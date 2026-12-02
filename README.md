@@ -104,7 +104,26 @@ lean4lint is a *syntax-level* tool. It does not elaborate terms, so:
 - tactic-produced references (e.g. `exact ⟨Foo.mk, _⟩` is fine, but
   `simp [Foo.mk]` is fine too since it's syntactic),
 - `@[implemented_by]`, `@[extern]`, and macro-generated references are
-  invisible.
+  invisible,
+- references that appear only inside a parse-error region are
+  invisible (analysis skips those regions).
+
+Declarations carrying `@[...]` attributes (e.g. `@[simp]`, `@[ext]`)
+are **never** flagged or deleted: they are referenced through
+elaboration (simp sets, ext lemmas) that syntax-level analysis cannot
+see. Named `instance`s are exempt for the same reason.
+
+`--fix` behavior:
+- applies every *fixable* diagnostic and iterates to a fixed point
+  (removals can orphan further declarations; bounded at 32 rounds),
+- reports the **final** state and exits 1 while any diagnostic
+  remains (ruff semantics),
+- never removes `public import` lines (API surface) or imports whose
+  module source is outside the analyzed tree,
+- CRLF line endings are preserved on files with no fixable
+  diagnostics; files WITH fixes are rewritten with LF endings,
+- a file whose every declaration is removed becomes empty (no stray
+  whitespace).
 
 Flagged-but-actually-used declarations are possible in metaprogramming-
 heavy files — check the `E-PARSE` list first, and review before running

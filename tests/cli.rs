@@ -208,6 +208,67 @@ fn fix_blank_collapse_does_not_shift_deletion_target() {
 }
 
 #[test]
+fn attributed_decls_never_flagged() {
+    // @[simp]/@[ext] users are referenced through elaboration (simp
+    // sets), invisible to syntax analysis — never flagged, never
+    // deleted, even when privately scoped with zero textual refs.
+    let d = tmpdir("simpattr");
+    std::fs::write(
+        format!("{}/D.lean", d),
+        "import Foo\n@[simp]\nprivate theorem lemma : True := trivial\ndef pub : Nat := 1\n",
+    )
+    .unwrap();
+    let (out, _code) = run(&["check", ".", "--fix"], &d);
+    assert!(
+        !out.contains("lemma"),
+        "attributed private decl flagged:\n{out}"
+    );
+    let fixed = std::fs::read_to_string(format!("{}/D.lean", d)).unwrap();
+    assert!(
+        fixed.contains("@[simp]"),
+        "attributed decl deleted:\n{fixed}"
+    );
+}
+
+#[test]
+fn crlf_line_offsets_not_desynced() {
+    // Regression: line_range used lines() which drops the CR, shifting
+    // every fix on line >= 2 by one byte per preceding line — a real
+    // character was deleted from `:= 2`.
+    let d = tmpdir("crlffix");
+    std::fs::write(
+        format!("{}/A.lean", d),
+        b"def a := 1\r\n#check a\r\n#check a\r\n#check a\r\ndef b := 2  \r\n#check b\r\n",
+    )
+    .unwrap();
+    let (_, _code) = run(&["check", ".", "--fix"], &d);
+    let fixed = std::fs::read(format!("{}/A.lean", d)).unwrap();
+    let s = String::from_utf8_lossy(&fixed).to_string();
+    assert!(
+        s.contains("def b := 2"),
+        "character deleted by CRLF-desynced fix: {fixed:?}"
+    );
+}
+
+#[test]
+fn mutual_with_named_end_keeps_end() {
+    // A `mutual` closes with a BARE `end`; a named `end Foo` belongs
+    // to a namespace. Whole-block removal must not consume it.
+    let d = tmpdir("namedend");
+    std::fs::write(
+        format!("{}/M.lean", d),
+        "mutual\ndef a : Nat := 0\ndef b : Nat := 1\nend Foo\ndef c : Nat := 2\n",
+    )
+    .unwrap();
+    let (_, _code) = run(&["check", ".", "--fix", "--strip-unused"], &d);
+    let fixed = std::fs::read_to_string(format!("{}/M.lean", d)).unwrap();
+    // Invalid input: the named end stays for balance, the mutual
+    // keyword and dead members go.
+    assert!(!fixed.contains("mutual"), "mutual kept:\n{fixed}");
+    assert!(fixed.contains("end Foo"), "named end consumed:\n{fixed}");
+}
+
+#[test]
 fn nested_mutual_whole_block_removal_no_panic() {
     // Regression: nested `mutual` blocks (parse-recovery artifact) used
     // to panic (index out of range) when both whole-block edits fired.
