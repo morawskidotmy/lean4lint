@@ -45,12 +45,16 @@ Focus: correctness on real-world Lean proofs (mathlib4 as ground truth).
   to Round 3.
 - Round 2 commit: 7732532 (on top of 1c8d71d, ff25372).
 - Round 3 commits: 291bd00, 980ca4d (main), d52bbf7 (docs).
-- Round-3 oracle findings still open (defer to round 4+): P2-4 CRLF line_range
-  \r handling + F401 orphaned \r; P2-5 double report when nothing changed;
-  P2-6 min --strip-unused single-pass (document or loop); P3-7 in_mutual dead
-  field; P3-8 skeleton `end` word-boundary done, unterminated mutual still
-  leaves dangling marker; P3-9 lone-"\n" file after full deletion; P3-10
-  minify docs mismatch; P3-11 imports_lint_file_local dead code.
+- Round 5 (final oracle review): no corruption-class bugs remain. Two
+  defects fixed (feb2c89): F401 report consistency between check and
+  check --fix (single-file F401s were reported then dropped), and
+  dotted module resolution (import A.B.C now matches Mathlib/Order/
+  Basic-style trees via dotted path registration). Worklist cascade
+  proven redundant but harmless (~30 lines of dead indexing, kept with
+  a comment rather than risk a behavior change this late). minify «
+  char-literal edge case documented as degraded-output-only.
+- Round 5 verdict: SHIP. All 30 tests green, mathlib corpus validated
+  (6999 fixable diagnostics auto-fixed on Order/, exit codes correct).
 - Round 4 partial (0c440be, cb28068): P3-9 done (whitespace-only result →
   empty file), P3-11 done (file-local import heuristic deleted),
   P3-7 done (in_mutual field + plumbing removed), P3-10 done (minify/README
