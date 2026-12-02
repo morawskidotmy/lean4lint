@@ -22,5 +22,18 @@ Focus: correctness on real-world Lean proofs (mathlib4 as ground truth).
 
 ## Notes
 
-- Round 1 oracle: launched (ses_dc90310dcffeq5FGHFojtU7XjL)
-- Known pending: grammar rebuild for `@[...] alias X.y := ...` support (parser.c regen in progress)
+- Round 1 oracle: launched (ses_dc90310dcffeq5FGHFojtU7XjL) — completed; its
+  fixes were committed as 1c8d71d (decl_start_byte, overlap-safe edit
+  application, external-import fixability, public-import guard).
+- Committed checkpoint: 1c8d71d + ff25372 (both suites green: 10 unit + 12 CLI).
+- Known pending: grammar rebuild for `@[...] alias X.y := ...` support
+  (parser.c regen in /home/dj/vendor-tree-sitter-lean).
+- MEMORY CONSTRAINT: previous run OOM-killed. Rules for this run:
+  - build with `cargo build --release` only (no debug builds; incremental
+    debug artifacts already in target/ are large — consider `cargo clean`
+    of debug profile if memory pressure appears)
+  - one cargo invocation at a time; never run cargo + mathlib smoke in
+    parallel
+  - smoke tests stream files one at a time; never read the whole Mathlib
+    tree into one Python list
+  - watch `free -h` between rounds; swap use >2G is a warning sign
