@@ -3,7 +3,7 @@ name = "lean4lint"
 version = "0.1.0"
 edition = "2021"
 description = "An extremely fast Lean 4 linter, formatter, and minifier — ruff-style, single binary"
-license = "MIT"
+license = "AGPL-3.0-or-later"
 
 [dependencies]
 tree-sitter = "0.25"

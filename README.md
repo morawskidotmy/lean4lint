@@ -119,4 +119,4 @@ python3 /tmp/opencode/smoke.py   # mathlib4 corpus smoke (if cloned)
 
 ## License
 
-MIT
+AGPL-3.0-or-later — see [LICENSE](LICENSE).
