@@ -326,26 +326,37 @@ fn run_min(paths: &[PathBuf], level: &str, strip_unused: bool, in_place: bool) -
 
     // Optionally delete unused declarations first: compute project
     // analysis aggressively, then delete exactly the flagged decls.
+    // Iterated to a fixed point (bounded): removing a decl can orphan
+    // the decls it was the last referencer of.
     let stripped: Vec<(String, String)> = if strip_unused {
-        let unused = lint::project_analysis(&files, true);
-        let mut by_file: HashMap<&str, Vec<&lint::Diagnostic>> = HashMap::new();
-        for (_i, d) in &unused {
-            by_file.entry(d.file.as_str()).or_default().push(d);
-        }
-        files
-            .iter()
-            .map(|(path, src)| {
+        let mut current = files.clone();
+        for _round in 0..32 {
+            let unused = lint::project_analysis(&current, true);
+            let mut by_file: HashMap<&str, Vec<&lint::Diagnostic>> = HashMap::new();
+            for (_i, d) in &unused {
+                by_file.entry(d.file.as_str()).or_default().push(d);
+            }
+            let mut changed_any = false;
+            let mut next = Vec::with_capacity(current.len());
+            for (path, src) in &current {
                 let new_src = match by_file.get(path.as_str()) {
                     Some(diags) => {
-                        let owned: Vec<lint::Diagnostic> = diags.iter().map(|d| (*d).clone()).collect();
+                        let owned: Vec<lint::Diagnostic> =
+                            diags.iter().map(|d| (*d).clone()).collect();
                         fix::remove_flagged_decls(path, src, &owned)
                             .unwrap_or_else(|| src.clone())
                     }
                     None => src.clone(),
                 };
-                (path.clone(), new_src)
-            })
-            .collect()
+                changed_any |= new_src != *src;
+                next.push((path.clone(), new_src));
+            }
+            current = next;
+            if !changed_any {
+                break;
+            }
+        }
+        current
     } else {
         files.clone()
     };
