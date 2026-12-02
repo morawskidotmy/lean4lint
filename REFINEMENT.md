@@ -63,6 +63,10 @@ Focus: correctness on real-world Lean proofs (mathlib4 as ground truth).
       tests green. Corpus: E-PARSE 1111 (documented grammar limitation,
       deletion-guarded), E501 10, F401 109 (up from 2 — dotted
       resolution now correctly attributes subdirectory imports).
+- [x] Round 5 (redo, against current tree): findings #1 (W291/W293
+      CRLF no-op) and #2 (ambiguous suffix → wrong-file deletion)
+      verified FIXED; #3/#4 README wording corrected; #7 mutual gate
+      tightened. 33 tests green, interaction probes pass.
 - [ ] Round 6 (redo): post-round-4 full re-review → implement → verify → commit
 - [ ] Round 7 (redo): re-review → implement → verify → commit
 - [ ] Round 8 (redo, final): verify batch, accepted-risks list, ship/no-ship verdict
