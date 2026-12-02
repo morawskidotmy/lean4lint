@@ -52,7 +52,7 @@ lean4lint min --in-place --level all src/   # write *.min.lean next to sources
 | F401   | `import M` appears unused | line deletion |
 | E501   | line too long (`--line-length`, default 100) | no |
 | E-PARSE | syntax the grammar doesn't understand; analysis may be incomplete | no |
-| W191   | tab character in indentation | 2-space indent |
+| W191   | tab character in indentation | via `fmt` (2-space indent) |
 | W291   | trailing whitespace | whitespace strip |
 | W292   | no newline at end of file | newline add |
 | W293   | whitespace-only line | whitespace strip |
@@ -120,8 +120,8 @@ see. Named `instance`s are exempt for the same reason.
   remains (ruff semantics),
 - never removes `public import` lines (API surface) or imports whose
   module source is outside the analyzed tree,
-- CRLF line endings are preserved on files with no fixable
-  diagnostics; files WITH fixes are rewritten with LF endings,
+- CRLF line endings are preserved through `fmt` and `check --fix`;
+  the tool never converts a file's line-ending convention,
 - a file whose every declaration is removed becomes empty (no stray
   whitespace).
 

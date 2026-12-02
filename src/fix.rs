@@ -25,14 +25,16 @@ pub fn apply_fixes(path: &str, source: &str, diags: &[Diagnostic]) -> String {
         match d.code.as_str() {
             "W291" | "W293" => {
                 if let Some((start, end)) = line_range(source, d.line) {
-                    // trim_end() also eats a CRLF's '\r' (it IS trailing
-                    // whitespace to Rust), which would drop this line's
-                    // CR terminator. Trim only spaces/tabs, and leave
-                    // the '\r' for collapse_blank_runs to re-emit.
-                    let content_end = source[start..end]
-                        .trim_end_matches([' ', '\t'])
-                        .len();
-                    edits.push((start + content_end, end, String::new()));
+                    // line_range's end includes a CRLF's '\r'. Trim only
+                    // spaces/tabs UP TO the '\r' (a plain trim_end would
+                    // stop at '\r', making the edit a no-op) and splice
+                    // out just the spaces; the '\r' itself stays.
+                    let line = &source[start..end];
+                    let no_cr = line.strip_suffix('\r').unwrap_or(line);
+                    let content_end = no_cr.trim_end_matches([' ', '\t']).len();
+                    if content_end < no_cr.len() {
+                        edits.push((start + content_end, start + no_cr.len(), String::new()));
+                    }
                 }
             }
             "W292" => {
@@ -137,7 +139,11 @@ pub fn remove_flagged_decls(path: &str, source: &str, flagged: &[Diagnostic]) ->
     // UNLESS the file contains a `mutual` skeleton left by an earlier
     // round (rare), which must be cleaned even with no targets.
     if target_bytes.is_empty() && target_rows.is_empty() {
-        if !source.contains("mutual") {
+        // Cheap pre-check: a real `mutual` skeleton starts a line with
+        // the keyword (substring match would also hit comments, strings,
+        // and identifiers like `myMutualHelper`).
+        let maybe_skeleton = source.lines().any(|l| l.trim_start().starts_with("mutual"));
+        if !maybe_skeleton {
             return None;
         }
         let tree = parse(source)?;

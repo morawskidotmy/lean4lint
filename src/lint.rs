@@ -142,24 +142,36 @@ pub fn project_analysis(
     // when M's last component is referenced as an identifier.
     for (fidx, imps) in imports.iter().enumerate() {
         for (module, line) in imps {
-            // Resolve `import M` to a project file by exact or suffix
-            // path match (`/M.lean` or `M.lean`).
-            let resolved = module_to_file
-                .get(module)
-                .copied()
-                .or_else(|| {
-                    files.iter().position(|(p, _)| {
-                        let norm = p.replace('\\', "/");
-                        norm.strip_suffix(".lean").is_some_and(|s| {
-                            // Compare against both the raw path stem and
-                            // its dotted form (slashes <-> dots).
-                            s == module.as_str()
-                                || s.replace('/', ".") == *module
-                                || s.ends_with(&format!("/{module}"))
-                                || s.replace('/', ".").ends_with(&format!(".{module}"))
-                        })
+            // Resolve `import M` to a project file by exact path match
+            // (slash and dotted forms). The suffix fallback applies
+            // ONLY when exactly one file matches — with two candidates
+            // (`A/Order/Basic.lean` vs `B/Order/Basic.lean` for
+            // `import Order.Basic`) picking either would be a guess,
+            // and a wrong guess makes --fix delete the wrong file's
+            // declarations.
+            let resolved = module_to_file.get(module).copied().or_else(|| {
+                let norm_stem = |p: &String| {
+                    let norm = p.replace('\\', "/");
+                    norm.strip_suffix(".lean").unwrap_or(&norm).to_string()
+                };
+                let candidates: Vec<usize> = files
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, (p, _))| {
+                        let s = norm_stem(p);
+                        s == *module
+                            || s.replace('/', ".") == *module
+                            || s.ends_with(&format!("/{module}"))
+                            || s.replace('/', ".").ends_with(&format!(".{module}"))
                     })
-                });
+                    .map(|(i, _)| i)
+                    .collect();
+                if candidates.len() == 1 {
+                    Some(candidates[0])
+                } else {
+                    None // zero or ambiguous: treat as unresolved
+                }
+            });
             let used = match resolved {
                 Some(def_file) if def_file != fidx => defs_per_file[def_file]
                     .iter()
@@ -336,6 +348,10 @@ fn whitespace_lint(path: &str, source: &str, line_length: usize, diags: &mut Vec
     let mut blank_run = 0;
     for (i, line) in source.lines().enumerate() {
         let line_no = i + 1;
+        // A CRLF line's '\r' is not visible content: strip it before
+        // the trailing-whitespace/length checks (a CRLF blank line
+        // "  \r\n" must still fire W293; a \r must not inflate E501).
+        let line = line.strip_suffix('\r').unwrap_or(line);
         if line.ends_with([' ', '\t']) {
             let code = if line.trim().is_empty() { "W293" } else { "W291" };
             diags.push(Diagnostic {
@@ -361,6 +377,7 @@ fn whitespace_lint(path: &str, source: &str, line_length: usize, diags: &mut Vec
             decl_start_byte: None,
             });
         }
+        // Visible length: a CRLF line's '\r' is not a visible char.
         let vis = line.chars().count();
         if vis > line_length {
             diags.push(Diagnostic {
