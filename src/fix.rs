@@ -9,7 +9,7 @@
 //!    detected and resolved (longest/earliest wins) so no edit can
 //!    corrupt another's offsets.
 
-use crate::ast::{collect_declarations, parse};
+use crate::ast::{collect_declarations, parse, Declaration};
 use crate::lint::Diagnostic;
 use std::collections::{HashMap, HashSet};
 use tree_sitter::Node;
@@ -87,14 +87,24 @@ fn apply_edits(source: &str, edits: &[(usize, usize, String)]) -> String {
 /// Delete the declarations flagged by `flagged` (U001/U002 diagnostics
 /// for exactly this file) from `source`.
 pub fn remove_flagged_decls(path: &str, source: &str, flagged: &[Diagnostic]) -> Option<String> {
-    let target_rows: HashSet<usize> = flagged
+    // Match by the declaration's exact start byte (recorded when the
+    // diagnostic was created), falling back to the line number only for
+    // diagnostics that predate the byte field. Byte matching is immune
+    // to line shifts from earlier edits in the same run.
+    let target_bytes: HashSet<usize> = flagged
         .iter()
         .filter(|d| d.file == path && (d.code == "U001" || d.code == "U002"))
+        .filter_map(|d| d.decl_start_byte)
+        .collect();
+    let target_rows: HashSet<usize> = flagged
+        .iter()
+        .filter(|d| {
+            d.file == path
+                && (d.code == "U001" || d.code == "U002")
+                && d.decl_start_byte.is_none()
+        })
         .map(|d| d.line - 1)
         .collect();
-    if target_rows.is_empty() {
-        return None;
-    }
     let tree = parse(source)?;
     let root = tree.root_node();
     let decls = collect_declarations(root, source);
@@ -116,11 +126,21 @@ pub fn remove_flagged_decls(path: &str, source: &str, flagged: &[Diagnostic]) ->
         }
     }
     let mut whole_block: HashSet<usize> = HashSet::new(); // mutual block start bytes fully deleted
-    for (mstart, _) in &mutual_all {
-        if let Some(rows) = member_rows.get(mstart) {
-            if !rows.is_empty() && rows.iter().all(|r| target_rows.contains(r)) {
-                whole_block.insert(*mstart);
-            }
+    for (mstart, mend) in &mutual_all {
+        // A block is fully deleted when every member is targeted — by
+        // byte (preferred) or by row.
+        let members: Vec<&Declaration> = decls
+            .iter()
+            .filter(|d| d.start_byte >= *mstart && d.end_byte <= *mend)
+            .collect();
+        if members.is_empty() {
+            continue;
+        }
+        let all_targeted = members.iter().all(|d| {
+            target_bytes.contains(&d.start_byte) || target_rows.contains(&(d.line - 1))
+        });
+        if all_targeted {
+            whole_block.insert(*mstart);
         }
     }
 
@@ -133,7 +153,9 @@ pub fn remove_flagged_decls(path: &str, source: &str, flagged: &[Diagnostic]) ->
         {
             continue;
         }
-        if target_rows.contains(&(decl.line - 1)) {
+        let hit = target_bytes.contains(&decl.start_byte)
+            || target_rows.contains(&(decl.line - 1));
+        if hit {
             let mut end = decl.end_byte;
             // Swallow exactly one following newline.
             if source.as_bytes().get(end) == Some(&b'\n') {
@@ -150,6 +172,33 @@ pub fn remove_flagged_decls(path: &str, source: &str, flagged: &[Diagnostic]) ->
                 end += 1;
             }
             edits.push((*mstart, end));
+        }
+    }
+    // Also remove mutual skeletons left empty by earlier rounds
+    // (`mutual` marker immediately followed by `end` with no members).
+    {
+        let mut cursor = root.walk();
+        for child in root.children(&mut cursor) {
+            if child.kind() == "mutual" {
+                let start = child.end_byte(); // end of the `mutual` keyword
+                let end = child.end_byte();
+                // Look ahead: next non-whitespace content should be `end`.
+                let rest = &source[start..];
+                let trimmed = rest.trim_start();
+                let gap = &source[start..start + (rest.len() - trimmed.len())];
+                // Empty skeleton: nothing but whitespace between the
+                // `mutual` keyword and the `end`.
+                if trimmed.starts_with("end") && gap.trim().is_empty() {
+                    // Remove from the `mutual` keyword through the `end`
+                    // plus one newline.
+                    let end_pos = start + (rest.len() - trimmed.len()) + 3;
+                    let mut end_pos = end_pos.min(source.len());
+                    if source.as_bytes().get(end_pos) == Some(&b'\n') {
+                        end_pos += 1;
+                    }
+                    edits.push((child.start_byte(), end_pos));
+                }
+            }
         }
     }
     if edits.is_empty() {
@@ -269,6 +318,10 @@ mod tests {
 
     #[test]
     fn stale_diag_line_deletes_nothing() {
+        // A stale diagnostic whose byte position and line match no
+        // declaration must delete nothing. The byte (9999) and line (99)
+        // both point past/away from real decls; in particular the line
+        // must not be re-matched against a DIFFERENT live declaration.
         let src = "def a : Nat := 1\ndef b : Nat := 2\n";
         let diag = Diagnostic {
             file: "x.lean".into(),
@@ -277,9 +330,22 @@ mod tests {
             code: "U001".into(),
             message: String::new(),
             fixable: true,
-            decl_start_byte: Some(17), // past the actual content
+            decl_start_byte: Some(9999), // matches nothing
         };
         assert_eq!(remove_flagged_decls("x.lean", src, &[diag]), None);
+
+        // A diagnostic whose stale line points at a DIFFERENT live decl
+        // must not delete that decl (byte mismatch wins).
+        let stale = Diagnostic {
+            file: "x.lean".into(),
+            line: 2, // points at `b` by line...
+            column: 1,
+            code: "U001".into(),
+            message: String::new(),
+            fixable: true,
+            decl_start_byte: Some(9999), // ...but bytes say otherwise
+        };
+        assert_eq!(remove_flagged_decls("x.lean", src, &[stale]), None);
     }
 
     #[test]

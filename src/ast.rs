@@ -43,7 +43,8 @@ pub struct Declaration {
 pub fn collect_declarations(root: Node, source: &str) -> Vec<Declaration> {
     let mut out = Vec::new();
     let mut namespace: Vec<String> = Vec::new();
-    walk_commands(root, source, &mut namespace, false, &mut out);
+    let mut scopes: Vec<i32> = Vec::new();
+    walk_commands(root, source, &mut namespace, &mut scopes, false, &mut out);
     out
 }
 
@@ -102,10 +103,22 @@ fn has_private(node: Node, source: &str) -> bool {
     false
 }
 
+const SCOPE_NAMESPACE: i32 = 1;
+const SCOPE_SECTION: i32 = 2;
+const SCOPE_MUTUAL: i32 = 3;
+
+/// True when a SCOPE_MUTUAL is currently open (marker seen, `end` not
+/// yet reached). Mutual blocks don't nest inside non-mutual decls in a
+/// way that matters here; innermost-open wins.
+fn in_mutual_current(scopes: &[i32]) -> bool {
+    scopes.contains(&SCOPE_MUTUAL)
+}
+
 fn walk_commands(
     root: Node,
     source: &str,
     namespace: &mut Vec<String>,
+    scopes: &mut Vec<i32>, // SCOPE_* constants
     in_mutual: bool,
     out: &mut Vec<Declaration>,
 ) {
@@ -115,50 +128,50 @@ fn walk_commands(
             "namespace" => {
                 if let Some(name) = name_of(child, source) {
                     namespace.push(name);
+                    scopes.push(SCOPE_NAMESPACE);
                 }
             }
+            "section" | "public_section" => {
+                // `section` (named or not) never contributes namespace
+                // prefix, but it DOES own an `end`.
+                scopes.push(SCOPE_SECTION);
+            }
+            "mutual" => {
+                // The grammar's `mutual` node is a flat marker; members
+                // are the sibling declarations up to the matching `end`.
+                scopes.push(SCOPE_MUTUAL);
+            }
             "end" => {
-                // `end A` closes namespace A; a bare `end` closes the
-                // innermost unnamed `section` — which never pushed a
-                // namespace — or a named block whose name the grammar
-                // didn't capture. Only pop when the `end` names the
-                // open namespace, or when nothing else is plausible.
+                // Pop the innermost scoped construct; if it's a
+                // namespace, drop its name. `end N` pops until (and
+                // including) the namespace named N.
                 let end_name = name_of(child, source);
                 match end_name {
                     Some(n) => {
-                        // Pop until the matching namespace (tolerate
-                        // mismatched input by stopping at the bottom).
-                        while !namespace.is_empty() {
-                            let top = namespace.pop().unwrap();
-                            if top == n {
-                                break;
+                        while !scopes.is_empty() {
+                            let kind = scopes.pop().unwrap();
+                            if kind == SCOPE_NAMESPACE {
+                                let top = namespace.pop();
+                                if top.as_deref() == Some(n.as_str()) {
+                                    break;
+                                }
                             }
                         }
                     }
                     None => {
-                        // Bare `end`: closes an unnamed `section` (which
-                        // pushed nothing) or an anonymous block. To avoid
-                        // popping a namespace it didn't open, only pop if
-                        // the enclosing construct is unknown — conservatively
-                        // keep the namespace stack intact. This trades a
-                        // wrong-namespace risk for a too-deep one; decls
-                        // inside a closed namespace get over-qualified
-                        // names, which only affects message cosmetics.
-                    }
-                }
-            }
-            "mutual" => {
-                // `mutual` groups sibling declarations; walk its children
-                // marking them as part of the group.
-                let mut c2 = child.walk();
-                for inner in child.children(&mut c2) {
-                    if inner.kind() == "declaration" {
-                        walk_declaration(inner, source, namespace, true, out);
+                        if let Some(kind) = scopes.pop() {
+                            if kind == SCOPE_NAMESPACE {
+                                namespace.pop();
+                            }
+                        }
                     }
                 }
             }
             "declaration" => {
-                walk_declaration(child, source, namespace, in_mutual, out);
+                // In-mutual iff a SCOPE_MUTUAL is open (mutual marker
+                // seen, matching `end` not yet reached).
+                let in_mut = in_mutual_current(scopes);
+                walk_declaration(child, source, namespace, in_mut, out);
             }
             // def/theorem/etc. may appear bare (without the `declaration`
             // wrapper) in some grammar paths.
@@ -287,5 +300,36 @@ mod tests {
         let decls = collect_declarations(tree.root_node(), src);
         assert_eq!(decls.len(), 1);
         assert_eq!(decls[0].namespace, vec!["A", "B"]);
+    }
+
+    #[test]
+    fn section_does_not_pop_namespace() {
+        // Regression: a bare `end` closing an unnamed `section` used to
+        // pop the enclosing namespace, mis-attributing later decls.
+        let src = "namespace A\nsection\ndef x : Nat := 1\nend\ndef y : Nat := 2\nend\n";
+        let tree = parse(src).unwrap();
+        let decls = collect_declarations(tree.root_node(), src);
+        assert_eq!(decls.len(), 2);
+        assert_eq!(decls[0].namespace, vec!["A"]);
+        assert_eq!(decls[1].namespace, vec!["A"], "y lost namespace A: {:?}", decls[1].namespace);
+    }
+
+    #[test]
+    fn mutual_members_collected() {
+        let src = "mutual\ndef ev : Bool := true\ndef od : Bool := false\nend\n";
+        let tree = parse(src).unwrap();
+        let decls = collect_declarations(tree.root_node(), src);
+        assert_eq!(decls.len(), 2, "mutual members not collected: {:?}", decls);
+        assert!(decls.iter().all(|d| d.in_mutual));
+    }
+
+    #[test]
+    fn private_def_detected() {
+        let src = "import Foo\nprivate def hidden : Nat := 1\ndef visible : Nat := 2\n";
+        let tree = parse(src).unwrap();
+        let decls = collect_declarations(tree.root_node(), src);
+        assert_eq!(decls.len(), 2);
+        assert!(decls[0].is_private, "hidden not marked private");
+        assert!(!decls[1].is_private, "visible marked private");
     }
 }

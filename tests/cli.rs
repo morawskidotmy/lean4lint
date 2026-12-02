@@ -159,6 +159,21 @@ fn mutual_group_kept_atomic() {
 }
 
 #[test]
+fn fix_blank_collapse_does_not_shift_deletion_target() {
+    // Regression: blank-run collapse (W303) shifted lines between
+    // diagnostics and the decl-removal pass, deleting the WRONG decl
+    // (`c` deleted instead of `b`).
+    let d = tmpdir("rowshift");
+    std::fs::write(format!("{}/A.lean", d), "def t := 1\n\n\n\ndef b := 2\ndef c := 3\n").unwrap();
+    std::fs::write(format!("{}/Z.lean", d), "import A\n#check t\n#check c\n").unwrap();
+    let (_, code) = run(&["check", ".", "--fix", "--strip-unused"], &d);
+    assert_eq!(code, 0);
+    let a = std::fs::read_to_string(format!("{}/A.lean", d)).unwrap();
+    assert!(a.contains("def c := 3"), "used decl `c` deleted (row shift):\n{a}");
+    assert!(!a.contains("def b"), "unused decl `b` kept:\n{a}");
+}
+
+#[test]
 fn mutual_all_members_deleted_removes_skeleton() {
     // Regression: deleting every member of a `mutual` block used to
     // leave an unparsable `mutual\nend` skeleton.
