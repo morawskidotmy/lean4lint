@@ -8,6 +8,11 @@ Focus: correctness on real-world Lean proofs (mathlib4 as ground truth).
       input (unterminated strings/comments/guillemets, deep nesting,
       CR-only, empty files): ALL CLEAN, no panics. Memory stable
       throughout (jemalloc holding RSS flat).
+- [x] Round 6+ (late oracle report): 4 findings, all fixed in 1186b88 —
+      #1 CRLF newline swallowing (phantom blanks on Windows checkouts)
+      #2 silent whole-file CRLF->LF in fmt/collapse_blank_runs
+      #3 sweep guard for absorbed top-level commands (parse recovery)
+      #4 W191 fixable:false (tab rewriting is fmt's job, not check's)
 - [x] Round 7: real-corpus --fix --strip-unused safety audit → implement → verify → commit
       (audit PASS: 0 emptied files on Order/, pre/post diagnostic delta
       is the expected +3 E-PARSE from error-recovery exposure after
