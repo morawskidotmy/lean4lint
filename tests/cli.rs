@@ -13,6 +13,10 @@
 //! - fmt_and_min                        — formatter + minifier basics
 //! - cli_error_paths                    — gather/fmt --check exit codes
 //! - minify_mathlib_smoke               — line preservation on real corpus
+//! - sorry_lint/admit/no-fp             — F-sorry: unfinished-proof detection,
+//!   never fixable, no false positives on clean proofs or strings
+//! - absorbed_import_flagged_e402       — E402 for absorbed import/open +
+//!   fix-safety: the absorbed line must survive --fix (sweep-guard interplay)
 
 use std::process::Command;
 
@@ -487,4 +491,70 @@ fn minify_mathlib_smoke() {
         missing.len(),
         missing.first()
     );
+}
+
+// ---------------------------------------------------------------------------
+// New rules: F-sorry (unfinished proofs) and E402 (absorbed import/open)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn sorry_lint_flagged_and_not_fixable() {
+    let d = tmpdir("sry");
+    // A sorry-only theorem in a script file: the sorry is flagged
+    // F-sorry, and the theorem itself is U001 — but --fix must NOT
+    // delete the declaration, because its node overlaps the F-sorry
+    // token and deletion would hide the unfinished proof.
+    std::fs::write(format!("{}/s.lean", d), "theorem t : True := sorry\n").unwrap();
+    let (out, code) = run(&["check", "s.lean"], &d);
+    assert_eq!(code, 1, "{out}");
+    assert!(out.contains("F-sorry"), "{out}");
+    assert!(out.contains("unfinished"), "{out}");
+    let (_, _) = run(&["check", "s.lean", "--fix"], &d);
+    let after = std::fs::read_to_string(format!("{}/s.lean", d)).unwrap();
+    assert_eq!(
+        after,
+        "theorem t : True := sorry\n",
+        "--fix deleted a sorry-carrying declaration"
+    );
+}
+
+#[test]
+fn admit_flagged_as_sorry() {
+    let d = tmpdir("admit");
+    std::fs::write(format!("{}/a.lean", d), "theorem t : True := by admit\n").unwrap();
+    let (out, _) = run(&["check", "a.lean"], &d);
+    assert!(out.contains("F-sorry"), "{out}");
+}
+
+#[test]
+fn no_sorry_false_positive_on_clean_proofs() {
+    let d = tmpdir("clean");
+    std::fs::write(
+        format!("{}/c.lean", d),
+        "theorem t : True := trivial\n\ndef s : String := \"sorry in string\"\n",
+    )
+    .unwrap();
+    let (out, _) = run(&["check", "c.lean"], &d);
+    assert!(!out.contains("F-sorry"), "{out}");
+}
+
+#[test]
+fn absorbed_import_flagged_e402() {
+    let d = tmpdir("e402");
+    // `import Foo` after a decl is absorbed into the decl's app node:
+    // flagged, and --fix must NOT sweep it away with a decl deletion.
+    std::fs::write(format!("{}/a.lean", d), "theorem t : Nat := 1\nimport Foo\n").unwrap();
+    let (out, code) = run(&["check", "a.lean"], &d);
+    assert!(out.contains("E402"), "{out}");
+    assert!(out.contains("absorbed"), "{out}");
+    assert_eq!(code, 1);
+    let (_, _) = run(&["check", "a.lean", "--fix", "--strip-unused"], &d);
+    let after = std::fs::read_to_string(format!("{}/a.lean", d)).unwrap();
+    assert!(after.contains("import Foo"), "absorbed import swept by fix:\n{after}");
+
+    // Top-level import must NOT flag E402.
+    let d2 = tmpdir("e402clean");
+    std::fs::write(format!("{}/b.lean", d2), "import Foo\n\ndef a : Nat := 1\n").unwrap();
+    let (out2, _) = run(&["check", "b.lean"], &d2);
+    assert!(!out2.contains("E402"), "{out2}");
 }

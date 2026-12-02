@@ -13,6 +13,17 @@ Focus: correctness on real-world Lean proofs (mathlib4 as ground truth).
       #2 silent whole-file CRLF->LF in fmt/collapse_blank_runs
       #3 sweep guard for absorbed top-level commands (parse recovery)
       #4 W191 fixable:false (tab rewriting is fmt's job, not check's)
+- [x] Round 9 (ruff-port batch): F-sorry + E402 rules implemented
+      (see docs/RUFF_TRANSLATION.md for the full mapping).
+      F-sorry: `sorry`/`admit` tokens (grammar folds admit into sorry;
+      nested same-kind child needs a single-emission guard). E402:
+      import/open absorbed into a decl's app node, refused inside
+      ERROR/MISSING regions (mathlib lesson: legal top-level `open`
+      is absorbed only in recovery contexts — 25 FPs, then 0 after
+      the guard). New deletion guard: decls containing sorry/admit
+      are never auto-deleted (would hide unfinished proofs).
+      45 tests green; corpus baseline unchanged (1111/10/109);
+      no F-sorry/E402 noise on mathlib Order/.
 - [x] Round 7: real-corpus --fix --strip-unused safety audit → implement → verify → commit
       (audit PASS: 0 emptied files on Order/, pre/post diagnostic delta
       is the expected +3 E-PARSE from error-recovery exposure after

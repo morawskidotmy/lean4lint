@@ -50,6 +50,8 @@ lean4lint min --in-place --level all src/   # write *.min.lean next to sources
 | U001   | declaration is never referenced | deletion |
 | U002   | private declaration is never used | deletion |
 | F401   | `import M` appears unused | line deletion |
+| F-sorry | proof is unfinished (`sorry`/`admit`) | no (never autofixable — deletion would hide the incompleteness) |
+| E402   | `import`/`open` absorbed into the preceding declaration | no (move the command above all declarations) |
 | E501   | line too long (`--line-length`, default 100) | no |
 | E-PARSE | syntax the grammar doesn't understand; analysis may be incomplete | no |
 | W191   | tab character in indentation | via `fmt` (2-space indent) |
@@ -57,6 +59,14 @@ lean4lint min --in-place --level all src/   # write *.min.lean next to sources
 | W292   | no newline at end of file | newline add |
 | W293   | whitespace-only line | whitespace strip |
 | W303   | 3+ consecutive blank lines | collapse |
+
+## Rule provenance
+
+Diagnostic codes follow [ruff](https://docs.astral.sh/ruff/rules/)
+conventions (F = Pyflakes-style correctness, E/W = pycodestyle-style,
+U = lean4lint-specific unused-code rules). The full ruff→Lean mapping,
+including rules considered and rejected, is in
+[docs/RUFF_TRANSLATION.md](docs/RUFF_TRANSLATION.md).
 
 ## How unused-declaration detection works
 

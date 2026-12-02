@@ -1,4 +1,5 @@
-//! Lint rules: unused declarations, unused imports, whitespace issues.
+//! Lint rules: unused declarations, unused imports, whitespace issues,
+//! proof-hygiene (sorry), and import-placement (absorbed import).
 //!
 //! Unused-declaration analysis is project-wide: every declaration
 //! contributes its name at a byte position; every identifier occurrence
@@ -66,6 +67,7 @@ pub fn lint_file(path: &str, source: &str, line_length: usize) -> Vec<Diagnostic
         });
     }
 
+    hygiene_lint(path, root, source, &mut diags);
     whitespace_lint(path, source, line_length, &mut diags);
     diags
 }
@@ -342,6 +344,164 @@ fn collect_imports(root: Node, source: &str, idx: usize, out: &mut Vec<Vec<(Stri
     }
 }
 
+/// Proof-hygiene and import-placement lints (single-file, parse-based):
+///
+/// - `F-sorry`: `sorry`/`admit` — an unfinished proof (the grammar has
+///   dedicated nodes for both; zero false positives).
+/// - `E402`: an `import`/`open` command absorbed into a preceding
+///   declaration by error recovery. Verified parse shape: in
+///   `def a : Nat := 1\nimport Foo\n` the import line becomes an
+///   application of `1` to identifier `import` — the user wrote a
+///   top-of-file command that silently means something else.
+fn hygiene_lint(path: &str, root: Node, source: &str, diags: &mut Vec<Diagnostic>) {
+    // Both rules are line-anchored and safe under error recovery:
+    // `sorry`/`admit` nodes are exact tokens, and the absorbed-command
+    // shape (an identifier spelled exactly `import`/`open` as an
+    // application head inside a declaration) is specific enough that
+    // no valid Lean produces it — `import`/`open` are reserved words.
+    // E402 additionally refuses error-recovery regions: a file with
+    // E-PARSE constructs can absorb legal top-level `open`/`import`
+    // commands into recovery nodes (measured on mathlib's Order tree:
+    // every E402 there coincided with nearby E-PARSE lines), so
+    // flagging inside an ERROR/MISSING span is noise. Same policy as
+    // the fixer's deletion guard.
+    let error_ranges = collect_error_ranges_full(root);
+    let mut seen_e402: HashSet<usize> = HashSet::new(); // line numbers
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        match node.kind() {
+            "sorry" => {
+                diags.push(Diagnostic {
+                    file: path.into(),
+                    line: node.start_position().row + 1,
+                    column: node.start_position().column + 1,
+                    code: "F-sorry".into(),
+                    message: format!(
+                        "`{}` — proof is unfinished (declaration `{}`)",
+                        source[node.start_byte()..node.end_byte()].trim(),
+                        enclosing_decl_name(node, source).unwrap_or_else(|| "?".into()),
+                    ),
+                    fixable: false,
+                    decl_start_byte: None,
+                });
+                // The grammar nests a same-kind `sorry` child inside the
+                // `sorry` node; descending into it would emit a duplicate
+                // diagnostic for the same token. One diagnostic per sorry.
+                continue;
+            }
+            "app" => {
+                // Absorbed-command check: an `app` inside a declaration
+                // whose text contains a line starting with exactly
+                // `import`/`open` on a later line than the declaration's
+                // start. Reserved words cannot be applications, so this
+                // shape only arises from a mis-placed command (verified:
+                // `def a := 1\nimport Foo` parses as `app "1\nimport Foo"`).
+                let (ns, ne) = (node.start_byte(), node.end_byte());
+                if enclosing_decl_start(node).is_none()
+                    || error_ranges
+                        .iter()
+                        .any(|&(es, ee)| ns < ee && ne > es)
+                {
+                    continue;
+                }
+                let txt = &source[ns..ne];
+                for l in txt.lines().skip(1) {
+                    let t = l.trim_start();
+                    let hit = ["import", "open"].iter().any(|kw| {
+                        t.starts_with(kw)
+                            && t[kw.len()..]
+                                .chars()
+                                .next()
+                                .is_none_or(|c| c.is_whitespace() || c == '_')
+                    });
+                    if hit {
+                        // Line number: count newlines up to the
+                        // keyword's byte position in the full source.
+                        let kw_pos = ns + txt.find(t).unwrap_or(0);
+                        let line = source[..kw_pos].matches('\n').count() + 1;
+                        // Nested `app` nodes covering the same absorbed
+                        // line each match; one diagnostic per line.
+                        if seen_e402.insert(line) {
+                            diags.push(Diagnostic {
+                                file: path.into(),
+                                line,
+                                column: 1,
+                                code: "E402".into(),
+                                message: format!(
+                                    "`{t}` at top level is absorbed into the preceding declaration (move it above all declarations)",
+                                    t = t.split_whitespace().next().unwrap_or(t),
+                                ),
+                                fixable: false,
+                                decl_start_byte: None,
+                            });
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            stack.push(child);
+        }
+    }
+}
+
+/// Byte ranges of every ERROR/MISSING node in the tree (unlike
+/// `collect_error_nodes`, all of them — the E402 guard needs the full
+/// set to refuse recovery regions).
+fn collect_error_ranges_full(root: Node) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if node.is_error() || node.is_missing() {
+            out.push((node.start_byte(), node.end_byte()));
+            continue;
+        }
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            stack.push(child);
+        }
+    }
+    out
+}
+
+/// The byte offset of the nearest enclosing declaration-like node.
+fn enclosing_decl_start(node: Node) -> Option<usize> {
+    let mut cur = node;
+    while let Some(p) = cur.parent() {
+        if matches!(p.kind(), "declaration" | "module" | "def" | "theorem") {
+            // A direct child of `module` is a real top-level command,
+            // not an absorbed one.
+            if p.kind() == "module" {
+                return None;
+            }
+            if p.parent().is_some_and(|gp| gp.kind() == "module") {
+                return Some(p.start_byte());
+            }
+        }
+        cur = p;
+    }
+    None
+}
+
+/// The name of the declaration enclosing `node`, for messages.
+fn enclosing_decl_name(node: Node, source: &str) -> Option<String> {
+    let mut cur = node;
+    while let Some(p) = cur.parent() {
+        if p.kind() == "declaration" || matches!(p.kind(), "def" | "theorem" | "example" | "instance") {
+            let mut c = p.walk();
+            for ch in p.children(&mut c) {
+                if ch.kind() == "identifier" {
+                    return Some(source[ch.start_byte()..ch.end_byte()].to_string());
+                }
+            }
+        }
+        cur = p;
+    }
+    None
+}
+
 /// Rules W291/W293 (trailing whitespace), E501 (line too long),
 /// W191 (tab indentation), W292 (no newline at EOF), W303 (blank runs).
 fn whitespace_lint(path: &str, source: &str, line_length: usize, diags: &mut Vec<Diagnostic>) {
@@ -513,5 +673,73 @@ fn collect_ids_flat(node: Node, source: &str, out: &mut HashSet<String>) {
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
         collect_ids_flat(child, source, out);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lint_one(src: &str) -> Vec<Diagnostic> {
+        lint_file("t.lean", src, 100)
+    }
+
+    fn codes(diags: &[Diagnostic]) -> Vec<&str> {
+        diags.iter().map(|d| d.code.as_str()).collect()
+    }
+
+    #[test]
+    fn sorry_flagged() {
+        let diags = lint_one("theorem t : True := sorry\n");
+        assert!(codes(&diags).contains(&"F-sorry"), "{diags:?}");
+        let d = diags.iter().find(|d| d.code == "F-sorry").unwrap();
+        assert_eq!((d.line, d.column), (1, 21));
+    }
+
+    #[test]
+    fn sorry_in_tactic_block_flagged() {
+        let diags = lint_one("theorem t : True := by\n  simp\n  sorry\n");
+        assert!(codes(&diags).contains(&"F-sorry"), "{diags:?}");
+    }
+
+    #[test]
+    fn admit_flagged() {
+        // `admit` parses as a `sorry` node containing `admit`.
+        let diags = lint_one("theorem t : True := by admit\n");
+        assert!(codes(&diags).contains(&"F-sorry"), "{diags:?}");
+    }
+
+    #[test]
+    fn clean_proof_no_sorry() {
+        let diags = lint_one("theorem t : True := trivial\n");
+        assert!(!codes(&diags).contains(&"F-sorry"), "{diags:?}");
+    }
+
+    #[test]
+    fn sorry_inside_string_not_flagged() {
+        let diags = lint_one("def s : String := \"sorry\"\n");
+        assert!(!codes(&diags).contains(&"F-sorry"), "{diags:?}");
+    }
+
+    #[test]
+    fn absorbed_import_flagged_e402() {
+        let diags = lint_one("def a : Nat := 1\nimport Foo\n");
+        assert!(codes(&diags).contains(&"E402"), "{diags:?}");
+        let d = diags.iter().find(|d| d.code == "E402").unwrap();
+        assert_eq!(d.line, 2);
+    }
+
+    #[test]
+    fn top_level_import_not_e402() {
+        let diags = lint_one("import Foo\ndef a : Nat := 1\n");
+        assert!(!codes(&diags).contains(&"E402"), "{diags:?}");
+    }
+
+    #[test]
+    fn top_level_open_not_e402() {
+        // `open` after a decl parses as a real top-level `open` node,
+        // so no E402 — but it's still legal Lean, don't false-positive.
+        let diags = lint_one("def a : Nat := 1\nopen Foo\n");
+        assert!(!codes(&diags).contains(&"E402"), "{diags:?}");
     }
 }

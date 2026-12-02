@@ -163,6 +163,12 @@ pub fn remove_flagged_decls(path: &str, source: &str, flagged: &[Diagnostic]) ->
     // the region needs manual attention.
     let error_ranges: Vec<(usize, usize)> = collect_error_ranges(root);
 
+    // Deletion safety (proof hygiene): refuse to delete a declaration
+    // whose range contains a `sorry`/`admit` token. Deleting an
+    // unfinished proof silently hides the incompleteness — the F-sorry
+    // diagnostic must stay visible until the user resolves it.
+    let sorry_positions: Vec<usize> = collect_sorry_positions(root);
+
     // Group mutual-block members: when EVERY member of a `mutual` block
     // is being deleted, remove the whole `mutual ... end` block instead
     // of leaving an unparsable `mutual end` skeleton.
@@ -237,6 +243,14 @@ pub fn remove_flagged_decls(path: &str, source: &str, flagged: &[Diagnostic]) ->
         if hit && in_error.contains(&di) {
             // Refuse: deleting through this region could sweep away
             // unrelated code (error recovery is untrustworthy).
+            continue;
+        }
+        if hit
+            && sorry_positions
+                .iter()
+                .any(|&sp| sp >= decl.start_byte && sp < decl.end_byte)
+        {
+            // Refuse: deleting hides the unfinished proof (F-sorry).
             continue;
         }
         if hit && sweeps_top_level_command(source, decl.start_byte, decl.end_byte) {
@@ -327,6 +341,27 @@ fn collect_error_ranges(root: Node) -> Vec<(usize, usize)> {
     }
     let mut out = Vec::new();
     walk(root, &mut out);
+    out
+}
+
+/// Byte positions of every `sorry`/`admit` token in the tree. Both
+/// parse as a `sorry` node (the grammar folds `admit` into `sorry`),
+/// so one node-kind check covers both. Used by the deletion guard: a
+/// declaration whose range contains one must never be auto-deleted —
+/// the F-sorry diagnostic must stay visible until the proof is real.
+fn collect_sorry_positions(root: Node) -> Vec<usize> {
+    let mut out = Vec::new();
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if node.kind() == "sorry" {
+            out.push(node.start_byte());
+            continue; // nested same-kind children: no second emission
+        }
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            stack.push(child);
+        }
+    }
     out
 }
 
