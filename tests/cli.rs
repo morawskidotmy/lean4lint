@@ -108,8 +108,14 @@ fn cross_file_import_resolution() {
         !out.contains("`import Defs` appears unused"),
         "used import flagged:\n{out}"
     );
-    let (_, code2) = run(&["check", ".", "--fix"], &d);
-    assert_eq!(code2, 0, "--fix run must exit 0");
+    let (out2, code2) = run(&["check", ".", "--fix"], &d);
+    // External import remains (never auto-removed) → exit 1 with the
+    // final-state report (ruff semantics).
+    assert_eq!(code2, 1, "--fix must exit 1 while unfixable diags remain:\n{out2}");
+    assert!(
+        out2.contains("1 remaining"),
+        "final report must count remaining diags:\n{out2}"
+    );
     let fixed = std::fs::read_to_string(format!("{}/Use.lean", d)).unwrap();
     assert!(fixed.contains("import Defs"), "removed used import:\n{fixed}");
     // Missing.Stuff is external (source not in the project): flagged but
@@ -155,6 +161,26 @@ fn mutual_group_kept_atomic() {
         out.matches("U001").count(),
         1,
         "expected exactly one U001 (both), mutual members must not be flagged:\n{out}"
+    );
+}
+
+#[test]
+fn fix_leaves_untouched_files_byte_identical() {
+    // A CRLF file with no fixable diagnostics must NOT be rewritten
+    // (no silent CRLF->LF normalization, no spurious "Fixed").
+    let d = tmpdir("crlf");
+    std::fs::write(format!("{}/A.lean", d), b"def a := 1\r\ndef b := 2\r\n").unwrap();
+    let (out, code) = run(&["check", ".", "--fix"], &d);
+    // The file is a script file (no imports): its decls are flagged
+    // U001 but not removable without --strip-unused → exit 1 while
+    // remaining. The critical assertion: bytes unchanged, no "Fixed".
+    assert_eq!(code, 1, "{out}");
+    assert!(!out.contains("Fixed"), "no fix happened, but Fixed printed");
+    let bytes = std::fs::read(format!("{}/A.lean", d)).unwrap();
+    assert_eq!(
+        bytes,
+        b"def a := 1\r\ndef b := 2\r\n",
+        "file with no fixable diagnostics was rewritten"
     );
 }
 
@@ -246,7 +272,11 @@ fn fix_unused_import_with_trailing_ws() {
     std::fs::write(format!("{}/Foo.lean", d), "def unused : Nat := 0\n").unwrap();
     std::fs::write(format!("{}/A.lean", d), "import Foo   \ndef x := 1\n").unwrap();
     let (out, code) = run(&["check", ".", "--fix"], &d);
-    assert_eq!(code, 0, "{out}");
+    // The import + trailing ws are fixed, but script-file decls (`x`,
+    // `unused`) remain flagged U001 — only removable with
+    // --strip-unused. Ruff semantics: exit 1 while anything remains.
+    assert_eq!(code, 1, "{out}");
+    assert!(out.contains("2 remaining"), "final report:\n{out}");
     let fixed = std::fs::read_to_string(format!("{}/A.lean", d)).unwrap();
     assert_eq!(fixed, "def x := 1\n", "corrupted by overlapping edits");
 }

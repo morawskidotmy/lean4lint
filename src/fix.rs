@@ -51,6 +51,17 @@ pub fn apply_fixes(path: &str, source: &str, diags: &[Diagnostic]) -> String {
         }
     }
 
+    // No direct edits: only run the blank-collapse when a W303 was
+    // flagged for this file (its fix IS the collapse). Otherwise return
+    // the source unchanged — this avoids silent CRLF→LF normalization
+    // via lines() and wasted fixed-point rounds.
+    let needs_collapse = diags
+        .iter()
+        .any(|d| d.fixable && d.file == path && d.code == "W303");
+    if edits.is_empty() && !needs_collapse {
+        return source.to_string();
+    }
+
     let out = apply_edits(source, &edits);
     collapse_blank_runs(&out)
 }
@@ -109,13 +120,21 @@ pub fn remove_flagged_decls(path: &str, source: &str, flagged: &[Diagnostic]) ->
     let root = tree.root_node();
     let decls = collect_declarations(root, source);
 
+    // Deletion safety: refuse to delete through a region containing a
+    // parse error. When the parser recovers badly (e.g. an unbalanced
+    // bracket), the error region can extend to EOF; deleting a flagged
+    // decl "inside" it would sweep away unrelated declarations. Skip
+    // the decl instead — the E-PARSE diagnostic already tells the user
+    // the region needs manual attention.
+    let error_ranges: Vec<(usize, usize)> = collect_error_ranges(root);
+
     // Group mutual-block members: when EVERY member of a `mutual` block
     // is being deleted, remove the whole `mutual ... end` block instead
     // of leaving an unparsable `mutual end` skeleton.
     let mut mutual_all: Vec<(usize, usize)> = Vec::new(); // (start,end) of fully-deleted mutual blocks
     let mut member_rows: HashMap<usize, Vec<usize>> = HashMap::new(); // mutual block start -> member rows
     {
-        collect_mutual_blocks(root, source, &mut mutual_all, &mut member_rows);
+        collect_mutual_blocks(root, &mut mutual_all);
         for (mstart, mend) in &mutual_all {
             let entry = member_rows.entry(*mstart).or_default();
             for decl in &decls {
@@ -145,6 +164,20 @@ pub fn remove_flagged_decls(path: &str, source: &str, flagged: &[Diagnostic]) ->
     }
 
     let mut edits: Vec<(usize, usize)> = Vec::new();
+    // A decl overlaps an error region when its byte range intersects one.
+    // (start < err_end && end > err_start) is the standard interval test.
+    let decls_in_error: HashSet<usize> = {
+        let mut set = HashSet::new();
+        for (i, decl) in decls.iter().enumerate() {
+            for (es, ee) in &error_ranges {
+                if decl.start_byte < *ee && decl.end_byte > *es {
+                    set.insert(i);
+                    break;
+                }
+            }
+        }
+        set
+    };
     for decl in &decls {
         // Skip members of mutual blocks being removed whole.
         if member_rows
@@ -155,6 +188,11 @@ pub fn remove_flagged_decls(path: &str, source: &str, flagged: &[Diagnostic]) ->
         }
         let hit = target_bytes.contains(&decl.start_byte)
             || target_rows.contains(&(decl.line - 1));
+        if hit && decls_in_error.contains(&(decls.iter().position(|d| d.start_byte == decl.start_byte && d.end_byte == decl.end_byte).unwrap_or(usize::MAX))) {
+            // Refuse: deleting through this region could sweep away
+            // unrelated code (error recovery is untrustworthy).
+            continue;
+        }
         if hit {
             let mut end = decl.end_byte;
             // Swallow exactly one following newline.
@@ -181,7 +219,6 @@ pub fn remove_flagged_decls(path: &str, source: &str, flagged: &[Diagnostic]) ->
         for child in root.children(&mut cursor) {
             if child.kind() == "mutual" {
                 let start = child.end_byte(); // end of the `mutual` keyword
-                let end = child.end_byte();
                 // Look ahead: next non-whitespace content should be `end`.
                 let rest = &source[start..];
                 let trimmed = rest.trim_start();
@@ -213,13 +250,32 @@ pub fn remove_flagged_decls(path: &str, source: &str, flagged: &[Diagnostic]) ->
     Some(out)
 }
 
-/// Find `mutual ... end` blocks: their byte ranges and the source rows
-/// of the declarations each block contains.
+/// Byte ranges of every ERROR/MISSING node in the tree. Used to refuse
+/// deleting through regions the parser did not understand: a decl whose
+/// range overlaps an error node may actually extend to EOF in the
+/// parser's view, so deleting it would sweep away unrelated code.
+fn collect_error_ranges(root: Node) -> Vec<(usize, usize)> {
+    fn walk(node: Node, out: &mut Vec<(usize, usize)>) {
+        if node.is_error() || node.is_missing() {
+            out.push((node.start_byte(), node.end_byte()));
+        }
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            walk(child, out);
+        }
+    }
+    let mut out = Vec::new();
+    walk(root, &mut out);
+    out
+}
+
+/// Find `mutual ... end` blocks: their byte ranges. The grammar's
+/// `mutual` node is a FLAT MARKER (spans only the keyword, like
+/// `section`/`namespace`); the block extends from the marker to the
+/// next top-level `end` node, paired in document order.
 fn collect_mutual_blocks(
     root: Node,
-    source: &str,
     blocks: &mut Vec<(usize, usize)>,
-    member_rows: &mut HashMap<usize, Vec<usize>>,
 ) {
     // The grammar's `mutual` node is a FLAT MARKER (spans only the
     // keyword, like `section`/`namespace`); the block extends from the
@@ -238,7 +294,6 @@ fn collect_mutual_blocks(
             _ => {}
         }
     }
-    let _ = source;
 }
 
 fn line_range(source: &str, line_no: usize) -> Option<(usize, usize)> {
@@ -251,14 +306,6 @@ fn line_range(source: &str, line_no: usize) -> Option<(usize, usize)> {
         start = end + 1; // +1 for '\n'
     }
     None
-}
-
-fn splice(source: &str, edits: &mut [(usize, usize, String)]) -> String {
-    apply_edits_owned(source, edits)
-}
-
-fn apply_edits_owned(source: &str, edits: &[(usize, usize, String)]) -> String {
-    apply_edits(source, edits)
 }
 
 fn collapse_blank_runs(source: &str) -> String {

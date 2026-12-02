@@ -245,12 +245,14 @@ fn walk_decl_kind(
 
 /// All `identifier` nodes inside `node`, except those that are the
 /// declaration's own name field or part of its signature binders.
+#[allow(dead_code)] // kept for grammar debugging / future rules
 pub fn referenced_identifiers(node: Node, source: &str) -> Vec<(String, usize)> {
     let mut out = Vec::new();
     collect_ids(node, source, &mut out);
     out
 }
 
+#[allow(dead_code)] // only reachable from referenced_identifiers
 fn collect_ids(node: Node, source: &str, out: &mut Vec<(String, usize)>) {
     let kind = node.kind();
     if kind == "identifier" {

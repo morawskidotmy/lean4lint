@@ -178,7 +178,9 @@ fn run_check(paths: &[PathBuf], fix: bool, strip_unused: bool, line_length: usiz
         // Removing a declaration can orphan the declarations it was the
         // last referencer of; iterate to a fixed point (bounded).
         let mut current = files.clone();
-        for _round in 0..10 {
+        // The orphan cascade on large real corpora (mathlib) is deep:
+        // measured convergence on Mathlib/Order takes ~14 rounds.
+        for _round in 0..32 {
             let round_unused = lint::project_analysis(&current, strip_unused);
             let round_ws: Vec<Vec<lint::Diagnostic>> = current
                 .par_iter()
@@ -219,14 +221,48 @@ fn run_check(paths: &[PathBuf], fix: bool, strip_unused: bool, line_length: usiz
                 break;
             }
         }
+        let mut changed_files = 0;
         for (path, src) in &current {
             let orig = files.iter().find(|(p, _)| p == path).map(|(_, s)| s);
             if let Some(orig) = orig {
                 if src != orig {
                     std::fs::write(path, src).with_context(|| format!("writing {}", path))?;
                     eprintln!("Fixed {}", path);
+                    changed_files += 1;
                 }
             }
+        }
+        // Report the FINAL state (ruff semantics): recompute diagnostics
+        // on the fixed text. Unfixable leftovers (e.g. E501, external
+        // F401) still gate the exit code.
+        let final_ws: Vec<Vec<lint::Diagnostic>> = current
+            .par_iter()
+            .map(|(path, src)| lint::lint_file_ws(path, src, line_length))
+            .collect();
+        let final_unused = lint::project_analysis(&current, strip_unused);
+        let mut final_all: Vec<lint::Diagnostic> =
+            final_ws.into_iter().flatten().collect();
+        if current.len() > 1 {
+            final_all.retain(|d| d.code != "F401");
+        }
+        final_all.extend(final_unused.into_iter().map(|(_, d)| d));
+        final_all
+            .sort_by(|a, b| (&a.file, a.line, a.column).cmp(&(&b.file, b.line, b.column)));
+        if changed_files > 0 {
+            writeln!(out)?;
+        }
+        for d in &final_all {
+            writeln!(out, "{d}")?;
+        }
+        write!(
+            out,
+            "\nFound {} fixable diagnostic{} fixed; {} remaining\n",
+            all.len(),
+            if all.len() == 1 { "" } else { "s" },
+            final_all.len(),
+        )?;
+        if !final_all.is_empty() {
+            std::process::exit(1);
         }
     }
 

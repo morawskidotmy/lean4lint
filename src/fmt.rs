@@ -14,6 +14,7 @@ pub fn format_source(source: &str) -> String {
     let mut out = String::with_capacity(source.len() + 16);
     let mut blank = 0usize;
     let mut wrote_any = false;
+    let mut last_content_end = 0usize;
     for line in source.lines() {
         // Replace tab indentation with 2-space units, strip trailing ws.
         let indent_end = line.len() - line.trim_start_matches([' ', '\t']).len();
@@ -26,17 +27,24 @@ pub fn format_source(source: &str) -> String {
 
         if rest.is_empty() {
             blank += 1;
-            // Emit at most 2 consecutive blank lines.
+            // Emit at most 2 consecutive blank lines; trailing blanks at
+            // EOF are trimmed after the loop (W391 semantics).
             if blank <= 2 && wrote_any {
                 out.push('\n');
             }
             continue;
         }
+        // This line has content: any blanks we emitted after it become
+        // trailing only if no content follows — track and trim at end.
         blank = 0;
         out.push_str(&indent_fixed);
         out.push_str(rest.trim_end());
         out.push('\n');
         wrote_any = true;
+        last_content_end = out.len();
+    }
+    if last_content_end < out.len() {
+        out.truncate(last_content_end);
     }
     out
 }
@@ -61,5 +69,12 @@ mod tests {
     #[test]
     fn eof_newline() {
         assert_eq!(format_source("def x := 1"), "def x := 1\n");
+    }
+
+    #[test]
+    fn trailing_blank_lines_stripped() {
+        // W391 semantics: exactly one trailing newline at EOF.
+        assert_eq!(format_source("def a := 1\n\n\n\n"), "def a := 1\n");
+        assert_eq!(format_source("def a := 1\n\n\n\ndef b := 2\n\n"), "def a := 1\n\n\ndef b := 2\n");
     }
 }

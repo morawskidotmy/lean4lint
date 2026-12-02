@@ -97,6 +97,7 @@ pub fn project_analysis(
     let mut defs_per_file: Vec<HashSet<String>> = vec![HashSet::new(); files.len()];
     let mut entry_names: HashSet<String> = HashSet::new();
 
+    let mut file_has_entry: HashSet<usize> = HashSet::new();
     for (idx, (_path, source)) in files.iter().enumerate() {
         let Some(tree) = parse(source) else { continue };
         let root = tree.root_node();
@@ -106,7 +107,11 @@ pub fn project_analysis(
         }
         collect_imports(root, source, idx, &mut imports);
         collect_refs(root, source, idx, &mut imports, &mut refs);
-        if collect_body_ids_entry(root, source, &mut entry_names) {
+        // Entry-point detection on the same parse (no second pass).
+        if collect_body_ids_entry(root, source, &mut entry_names)
+            || source.lines().any(|l| l.trim_start().starts_with("def main"))
+        {
+            file_has_entry.insert(idx);
             entry_names.insert("main".into());
         }
     }
@@ -218,16 +223,8 @@ pub fn project_analysis(
 
     // Conservative roots: files with entry points (`#eval`, `#check`,
     // `def main`) root ALL their declarations — scratch files exercise
-    // everything they define.
-    let mut file_has_entry: HashSet<usize> = HashSet::new();
-    for (idx, (_path, source)) in files.iter().enumerate() {
-        let Some(tree) = parse(source) else { continue };
-        let mut found = false;
-        walk_entry(tree.root_node(), source, &mut HashSet::new(), &mut found);
-        if found || source.lines().any(|l| l.trim_start().starts_with("def main")) {
-            file_has_entry.insert(idx);
-        }
-    }
+    // everything they define. (file_has_entry was filled in the parse
+    // loop above — single pass.)
     let mut queue: std::collections::VecDeque<usize> = (0..decls.len())
         .filter(|&i| {
             !decls[i].1.name.is_empty()
@@ -237,15 +234,34 @@ pub fn project_analysis(
                     || entry_names.contains(&qualified_name(&decls[i].1)))
         })
         .collect();
+    // name -> decl indices sharing that simple name: the worklist's
+    // inner loop is O(1) per referenced name instead of O(|decls|).
+    let mut by_name: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (i, (_fidx, d)) in decls.iter().enumerate() {
+        if !d.name.is_empty() {
+            by_name.entry(d.name.as_str()).or_default().push(i);
+        }
+    }
+    // file -> referenced names occurring in it: avoids rescanning all
+    // of `refs` for each popped deque entry.
+    let mut refs_by_file: Vec<Vec<&str>> = vec![Vec::new(); files.len()];
+    for (name, occs) in &refs {
+        let mut seen = std::collections::HashSet::new();
+        for &(rf, _) in occs {
+            if seen.insert(rf) {
+                refs_by_file[rf].push(name);
+            }
+        }
+    }
     while let Some(i) = queue.pop_front() {
         if !used.insert(i) {
             continue;
         }
         let fidx = decls[i].0;
-        for (name, occs) in refs.iter() {
-            if occs.iter().any(|&(rf, _)| rf == fidx) {
-                for (j, (_f2, d2)) in decls.iter().enumerate() {
-                    if d2.name == *name && !used.contains(&j) {
+        for name in &refs_by_file[fidx] {
+            if let Some(idxs) = by_name.get(*name) {
+                for &j in idxs {
+                    if !used.contains(&j) {
                         queue.push_back(j);
                     }
                 }
