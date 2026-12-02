@@ -7,6 +7,12 @@
 //!   lean4lint fmt [PATHS]...              conservative whitespace formatter
 //!   lean4lint min [PATHS]...              minify (strip comments/blank lines)
 
+// jemalloc global allocator (non-Windows): bounds memory growth on large
+// lint runs; freed pages return to the OS eagerly. See Cargo.toml.
+#[cfg(not(target_env = "msvc"))]
+#[global_allocator]
+static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
 mod ast;
 mod fix;
 mod fmt;
