@@ -166,19 +166,15 @@ pub fn remove_flagged_decls(path: &str, source: &str, flagged: &[Diagnostic]) ->
     let mut edits: Vec<(usize, usize)> = Vec::new();
     // A decl overlaps an error region when its byte range intersects one.
     // (start < err_end && end > err_start) is the standard interval test.
-    let decls_in_error: HashSet<usize> = {
-        let mut set = HashSet::new();
-        for (i, decl) in decls.iter().enumerate() {
-            for (es, ee) in &error_ranges {
-                if decl.start_byte < *ee && decl.end_byte > *es {
-                    set.insert(i);
-                    break;
-                }
-            }
-        }
-        set
-    };
-    for decl in &decls {
+    let in_error: HashSet<usize> = error_ranges
+        .iter()
+        .flat_map(|&(es, ee)| {
+            decls.iter().enumerate().filter_map(move |(i, d)| {
+                if d.start_byte < ee && d.end_byte > es { Some(i) } else { None }
+            })
+        })
+        .collect();
+    for (di, decl) in decls.iter().enumerate() {
         // Skip members of mutual blocks being removed whole.
         if member_rows
             .iter()
@@ -188,7 +184,7 @@ pub fn remove_flagged_decls(path: &str, source: &str, flagged: &[Diagnostic]) ->
         }
         let hit = target_bytes.contains(&decl.start_byte)
             || target_rows.contains(&(decl.line - 1));
-        if hit && decls_in_error.contains(&(decls.iter().position(|d| d.start_byte == decl.start_byte && d.end_byte == decl.end_byte).unwrap_or(usize::MAX))) {
+        if hit && in_error.contains(&di) {
             // Refuse: deleting through this region could sweep away
             // unrelated code (error recovery is untrustworthy).
             continue;
@@ -202,9 +198,15 @@ pub fn remove_flagged_decls(path: &str, source: &str, flagged: &[Diagnostic]) ->
             edits.push((decl.start_byte, end));
         }
     }
-    // Whole mutual blocks: replace the full span (plus one newline).
+    // Whole mutual blocks: replace the full span (plus one newline) —
+    // but only when the span itself is error-free (same safety rule
+    // as single declarations above).
     for (mstart, mend) in &mutual_all {
-        if whole_block.contains(mstart) {
+        if whole_block.contains(mstart)
+            && !error_ranges
+                .iter()
+                .any(|&(es, ee)| *mstart < ee && *mend > es)
+        {
             let mut end = *mend;
             if source.as_bytes().get(end) == Some(&b'\n') {
                 end += 1;
@@ -224,11 +226,14 @@ pub fn remove_flagged_decls(path: &str, source: &str, flagged: &[Diagnostic]) ->
                 let trimmed = rest.trim_start();
                 let gap = &source[start..start + (rest.len() - trimmed.len())];
                 // Empty skeleton: nothing but whitespace between the
-                // `mutual` keyword and the `end`.
-                if trimmed.starts_with("end") && gap.trim().is_empty() {
+                // `mutual` keyword and the `end`. Match the whole word
+                // `end` (not a prefix of e.g. `endowment`).
+                let first_word = trimmed.split_whitespace().next().unwrap_or("");
+                if first_word == "end" && gap.trim().is_empty() {
                     // Remove from the `mutual` keyword through the `end`
                     // plus one newline.
-                    let end_pos = start + (rest.len() - trimmed.len()) + 3;
+                    let word_start = rest.len() - trimmed.len();
+                    let end_pos = start + word_start + first_word.len();
                     let mut end_pos = end_pos.min(source.len());
                     if source.as_bytes().get(end_pos) == Some(&b'\n') {
                         end_pos += 1;

@@ -274,6 +274,12 @@ pub fn project_analysis(
         if d.name.is_empty() || used.contains(&i) {
             continue;
         }
+        // Named instances are referenced through typeclass resolution,
+        // not by name — flagging them produces deletions that silently
+        // change elaboration. Never flag.
+        if d.kind == "instance" {
+            continue;
+        }
         let no_imports = imports[fidx].is_empty();
         let (code, message) = if !aggressive && !d.is_private && !no_imports {
             continue; // public API in an imported file: not flagged
