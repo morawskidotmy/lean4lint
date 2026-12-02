@@ -162,7 +162,8 @@ fn run_check(paths: &[PathBuf], fix: bool, strip_unused: bool, line_length: usiz
     // decls are flagged depends on `strip_unused` (aggressive mode).
     let project = lint::project_analysis(&files, strip_unused);
     let mut all: Vec<lint::Diagnostic> = file_diags.into_iter().flatten().collect();
-    // Project import resolution supersedes the file-local heuristic.
+    // Project import resolution supersedes the file-local heuristic
+    // (lint_file's F401s are re-derived by project_analysis).
     all.retain(|d| d.code != "F401");
     all.extend(project.into_iter().map(|(_, d)| d));
     all.sort_by(|a, b| (&a.file, a.line, a.column).cmp(&(&b.file, b.line, b.column)));
@@ -202,9 +203,7 @@ fn run_check(paths: &[PathBuf], fix: bool, strip_unused: bool, line_length: usiz
                 .collect();
             let mut round_all: Vec<lint::Diagnostic> =
                 round_ws.into_iter().flatten().collect();
-            if current.len() > 1 {
-                round_all.retain(|d| d.code != "F401");
-            }
+            round_all.retain(|d| d.code != "F401");
             round_all.extend(round_unused.into_iter().map(|(_, d)| d));
             round_all
                 .sort_by(|a, b| (&a.file, a.line, a.column).cmp(&(&b.file, b.line, b.column)));
@@ -271,9 +270,7 @@ fn run_check(paths: &[PathBuf], fix: bool, strip_unused: bool, line_length: usiz
         let final_unused = lint::project_analysis(&current, strip_unused);
         let mut final_all: Vec<lint::Diagnostic> =
             final_ws.into_iter().flatten().collect();
-        if current.len() > 1 {
-            final_all.retain(|d| d.code != "F401");
-        }
+        final_all.retain(|d| d.code != "F401");
         final_all.extend(final_unused.into_iter().map(|(_, d)| d));
         final_all
             .sort_by(|a, b| (&a.file, a.line, a.column).cmp(&(&b.file, b.line, b.column)));

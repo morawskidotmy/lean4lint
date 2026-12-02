@@ -115,13 +115,17 @@ pub fn project_analysis(
         }
     }
 
-    // Map module name ("A.B.C") to project file index by path suffix.
+    // Map module name ("A.B.C") to project file index by path.
+    // Both the raw path stem ("Mathlib/Order/Basic") and the dotted
+    // form ("Mathlib.Order.Basic") are registered — `import A.B.C`
+    // uses dots, while the file tree uses slashes.
     let mut module_to_file: HashMap<String, usize> = HashMap::new();
     for (idx, (path, _)) in files.iter().enumerate() {
-        // "Mathlib/Order/Basic.lean" -> "Mathlib.Order.Basic"
         let p = path.replace('\\', "/");
         let stem = p.strip_suffix(".lean").unwrap_or(&p);
         module_to_file.insert(stem.to_string(), idx);
+        // Dotted module path: "Mathlib/Order/Basic" -> "Mathlib.Order.Basic"
+        module_to_file.insert(stem.replace('/', "."), idx);
         // Also register the bare file stem for flat layouts.
         let base = std::path::Path::new(stem)
             .file_stem()
@@ -147,7 +151,12 @@ pub fn project_analysis(
                     files.iter().position(|(p, _)| {
                         let norm = p.replace('\\', "/");
                         norm.strip_suffix(".lean").is_some_and(|s| {
-                            s == module.as_str() || s.ends_with(&format!("/{module}"))
+                            // Compare against both the raw path stem and
+                            // its dotted form (slashes <-> dots).
+                            s == module.as_str()
+                                || s.replace('/', ".") == *module
+                                || s.ends_with(&format!("/{module}"))
+                                || s.replace('/', ".").ends_with(&format!(".{module}"))
                         })
                     })
                 });
