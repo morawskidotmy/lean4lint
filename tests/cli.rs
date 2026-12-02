@@ -166,20 +166,27 @@ fn mutual_group_kept_atomic() {
 
 #[test]
 fn fix_leaves_untouched_files_byte_identical() {
-    // A CRLF file with no fixable diagnostics must NOT be rewritten
-    // (no silent CRLF->LF normalization, no spurious "Fixed").
+    // A CRLF file whose only diagnostics are NOT fixable without
+    // --strip-unused keeps its U001s (public decls in a library-style
+    // file are conservative-only); the file itself must NOT be
+    // rewritten (no silent CRLF->LF normalization, no spurious
+    // "Fixed"). Note: --fix DOES remove script-file decls by design,
+    // so use an import line to make this a library file.
     let d = tmpdir("crlf");
-    std::fs::write(format!("{}/A.lean", d), b"def a := 1\r\ndef b := 2\r\n").unwrap();
-    let (out, code) = run(&["check", ".", "--fix"], &d);
-    // The file is a script file (no imports): its decls are flagged
-    // U001 but not removable without --strip-unused → exit 1 while
-    // remaining. The critical assertion: bytes unchanged, no "Fixed".
-    assert_eq!(code, 1, "{out}");
-    assert!(!out.contains("Fixed"), "no fix happened, but Fixed printed");
+    std::fs::write(
+        format!("{}/A.lean", d),
+        b"import Foo\r\ndef a := 1\r\ndef b := 2\r\n",
+    )
+    .unwrap();
+    let (out, _code) = run(&["check", ".", "--fix"], &d);
+    // `import Foo` is external (Foo.lean doesn't exist): flagged F401
+    // but NEVER auto-removed; `a`/`b` are public in a file WITH an
+    // import → not flagged without --strip-unused. Nothing fixable.
+    assert!(!out.contains("Fixed"), "no fix should happen:\n{out}");
     let bytes = std::fs::read(format!("{}/A.lean", d)).unwrap();
     assert_eq!(
         bytes,
-        b"def a := 1\r\ndef b := 2\r\n",
+        b"import Foo\r\ndef a := 1\r\ndef b := 2\r\n",
         "file with no fixable diagnostics was rewritten"
     );
 }
@@ -197,6 +204,22 @@ fn fix_blank_collapse_does_not_shift_deletion_target() {
     let a = std::fs::read_to_string(format!("{}/A.lean", d)).unwrap();
     assert!(a.contains("def c := 3"), "used decl `c` deleted (row shift):\n{a}");
     assert!(!a.contains("def b"), "unused decl `b` kept:\n{a}");
+}
+
+#[test]
+fn nested_mutual_whole_block_removal_no_panic() {
+    // Regression: nested `mutual` blocks (parse-recovery artifact) used
+    // to panic (index out of range) when both whole-block edits fired.
+    let d = tmpdir("nestmut");
+    std::fs::write(
+        format!("{}/M.lean", d),
+        "mutual\ndef p : Nat := 0\nmutual\ndef q : Nat := 0\nend\nend\n",
+    )
+    .unwrap();
+    let (_, code) = run(&["check", ".", "--fix", "--strip-unused"], &d);
+    assert_eq!(code, 0, "must not panic");
+    let fixed = std::fs::read_to_string(format!("{}/M.lean", d)).unwrap();
+    assert_eq!(fixed, "", "nested mutual not fully removed:\n{fixed}");
 }
 
 #[test]
@@ -272,13 +295,13 @@ fn fix_unused_import_with_trailing_ws() {
     std::fs::write(format!("{}/Foo.lean", d), "def unused : Nat := 0\n").unwrap();
     std::fs::write(format!("{}/A.lean", d), "import Foo   \ndef x := 1\n").unwrap();
     let (out, code) = run(&["check", ".", "--fix"], &d);
-    // The import + trailing ws are fixed, but script-file decls (`x`,
-    // `unused`) remain flagged U001 — only removable with
-    // --strip-unused. Ruff semantics: exit 1 while anything remains.
-    assert_eq!(code, 1, "{out}");
-    assert!(out.contains("2 remaining"), "final report:\n{out}");
+    // The import + trailing ws are fixed; script-file decls (`x`,
+    // `unused`) are also removed now (conservative U001, ruff
+    // semantics: --fix applies every fixable diagnostic) → exit 0.
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("0 remaining"), "final report:\n{out}");
     let fixed = std::fs::read_to_string(format!("{}/A.lean", d)).unwrap();
-    assert_eq!(fixed, "def x := 1\n", "corrupted by overlapping edits");
+    assert_eq!(fixed, "", "corrupted by overlapping edits");
 }
 
 #[test]

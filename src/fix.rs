@@ -162,6 +162,21 @@ pub fn remove_flagged_decls(path: &str, source: &str, flagged: &[Diagnostic]) ->
             whole_block.insert(*mstart);
         }
     }
+    // Nested blocks (parse-recovery artifact): drop any whole-block
+    // range fully contained in another kept whole-block range, so the
+    // splice below never sees overlapping edits.
+    let mut block_edits: Vec<(usize, usize)> = Vec::new();
+    for (mstart, mend) in &mutual_all {
+        if !whole_block.contains(mstart) {
+            continue;
+        }
+        let contained = mutual_all.iter().any(|(s2, e2)| {
+            *s2 != *mstart && whole_block.contains(s2) && *mstart >= *s2 && *mend <= *e2
+        });
+        if !contained {
+            block_edits.push((*mstart, *mend));
+        }
+    }
 
     let mut edits: Vec<(usize, usize)> = Vec::new();
     // A decl overlaps an error region when its byte range intersects one.
@@ -201,11 +216,10 @@ pub fn remove_flagged_decls(path: &str, source: &str, flagged: &[Diagnostic]) ->
     // Whole mutual blocks: replace the full span (plus one newline) —
     // but only when the span itself is error-free (same safety rule
     // as single declarations above).
-    for (mstart, mend) in &mutual_all {
-        if whole_block.contains(mstart)
-            && !error_ranges
-                .iter()
-                .any(|&(es, ee)| *mstart < ee && *mend > es)
+    for (mstart, mend) in &block_edits {
+        if !error_ranges
+            .iter()
+            .any(|&(es, ee)| *mstart < ee && *mend > es)
         {
             let mut end = *mend;
             if source.as_bytes().get(end) == Some(&b'\n') {
@@ -246,12 +260,21 @@ pub fn remove_flagged_decls(path: &str, source: &str, flagged: &[Diagnostic]) ->
     if edits.is_empty() {
         return None;
     }
+    // Overlap-safe single pass in ORIGINAL coordinates (same discipline
+    // as apply_edits): sort by start; an edit is skipped if it overlaps
+    // the previous one (earliest/first-come wins).
     edits.sort_unstable();
     edits.dedup();
-    let mut out = source.to_string();
-    for (start, end) in edits.into_iter().rev() {
-        out.replace_range(start..end, "");
+    let mut out = String::with_capacity(source.len());
+    let mut pos = 0usize;
+    for (start, end) in edits {
+        if start < pos {
+            continue; // overlap: first-come wins
+        }
+        out.push_str(&source[pos..start]);
+        pos = end.max(pos);
     }
+    out.push_str(&source[pos..]);
     Some(out)
 }
 

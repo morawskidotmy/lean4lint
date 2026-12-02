@@ -205,12 +205,15 @@ fn run_check(paths: &[PathBuf], fix: bool, strip_unused: bool, line_length: usiz
                 // diagnostics' line/byte coordinates still match this
                 // exact text; whitespace fixes (which shift lines) run
                 // after, on the stripped text.
+                //
+                // No strip_unused gate here: without --strip-unused the
+                // only U001/U002 diagnostics that exist are already
+                // conservative (private decls, script-file decls), so
+                // removing them is safe in plain --fix too (ruff
+                // semantics: --fix applies every fixable diagnostic).
                 let mut new_src = src.clone();
-                if strip_unused {
-                    if let Some(stripped) = fix::remove_flagged_decls(path, &new_src, &round_all)
-                    {
-                        new_src = stripped;
-                    }
+                if let Some(stripped) = fix::remove_flagged_decls(path, &new_src, &round_all) {
+                    new_src = stripped;
                 }
                 new_src = fix::apply_fixes(path, &new_src, &round_all);
                 changed_any |= new_src != *src;
