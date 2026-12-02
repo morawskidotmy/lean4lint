@@ -8,7 +8,10 @@ Focus: correctness on real-world Lean proofs (mathlib4 as ground truth).
       input (unterminated strings/comments/guillemets, deep nesting,
       CR-only, empty files): ALL CLEAN, no panics. Memory stable
       throughout (jemalloc holding RSS flat).
-- [ ] Round 7: real-corpus --fix --strip-unused safety audit → implement → verify → commit
+- [x] Round 7: real-corpus --fix --strip-unused safety audit → implement → verify → commit
+      (audit PASS: 0 emptied files on Order/, pre/post diagnostic delta
+      is the expected +3 E-PARSE from error-recovery exposure after
+      decl removal, no new E501/F401)
 - [ ] Round 8 (final): full verify batch, accepted-risks list, final ship verdict
 - [x] Round 2: re-review → implement → verify → commit
       (error-region deletion guard, instance exemption, `end` word-boundary;
