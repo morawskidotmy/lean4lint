@@ -10,7 +10,13 @@ Focus: correctness on real-world Lean proofs (mathlib4 as ground truth).
       (error-region deletion guard, instance exemption, `end` word-boundary;
       oracle found 4 issues, all classes fixed; parse-error guard validated
       by probe)
-- [ ] Round 3
+- [x] Round 3: re-review → implement → verify → commit (980ca4d)
+      (P0 nested-mutual panic fix + overlap-safe splice; ruff-style --fix
+      semantics: final-state report, exit 1 while unfixable remain,
+      conservative U001/U002 removal without --strip-unused; single-parse
+      project_analysis + O(1)-per-name worklist: 36s → 13s; apply_fixes
+      early-return kills silent CRLF→LF; fmt trailing blanks stripped;
+      dead code removed; 30 tests green; mathlib Order validated)
 - [ ] Round 4
 - [ ] Round 5
 - [ ] Round 6
@@ -19,8 +25,10 @@ Focus: correctness on real-world Lean proofs (mathlib4 as ground truth).
 
 ## Verification tooling (run every round)
 
-- `cargo test --release` (14 unit + 15 CLI incl. mathlib smoke)
-- `python3 /tmp/opencode/corpus_check.py` — mathlib Order/ aggregate by code
+- `cargo test --release` (14 unit + 16 CLI incl. mathlib smoke)
+- `python3 /tmp/opencode/pristine.py` — mathlib Order/ aggregate by code
+  (pristine corpus: E-PARSE 1111, E501 10, F401 2, U002 1)
+- `python3 /tmp/opencode/timing.py` — check + check --fix --strip-unused timings
 - Grammar regen pending: `npx tree-sitter generate` needs memory-capped run
   (default run balloons to 6 GB RSS); try `python3 /tmp/opencode/gen_capped.py`
   which caps RLIMIT_AS at 3 GiB — that run FAILED: allocation failed, so the
@@ -36,3 +44,10 @@ Focus: correctness on real-world Lean proofs (mathlib4 as ground truth).
   matching over-pops namespace stack) and #4 (CRLF line_range) deferred
   to Round 3.
 - Round 2 commit: 7732532 (on top of 1c8d71d, ff25372).
+- Round 3 commits: 291bd00, 980ca4d (main), d52bbf7 (docs).
+- Round-3 oracle findings still open (defer to round 4+): P2-4 CRLF line_range
+  \r handling + F401 orphaned \r; P2-5 double report when nothing changed;
+  P2-6 min --strip-unused single-pass (document or loop); P3-7 in_mutual dead
+  field; P3-8 skeleton `end` word-boundary done, unterminated mutual still
+  leaves dangling marker; P3-9 lone-"\n" file after full deletion; P3-10
+  minify docs mismatch; P3-11 imports_lint_file_local dead code.
