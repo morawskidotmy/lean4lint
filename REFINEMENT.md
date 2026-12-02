@@ -17,7 +17,8 @@ Focus: correctness on real-world Lean proofs (mathlib4 as ground truth).
       project_analysis + O(1)-per-name worklist: 36s → 13s; apply_fixes
       early-return kills silent CRLF→LF; fmt trailing blanks stripped;
       dead code removed; 30 tests green; mathlib Order validated)
-- [ ] Round 4
+- [x] Round 4: attribute-aware unused analysis, CRLF line_range fix,
+      min --strip-unused fixed point (cb28068, 1fbdd4c)
 - [x] Round 5 (final): SHIP verdict. Oracle found 2 defects (F401 report
       inconsistency between check/check --fix; dotted module resolution
       never matching subdirectory files) — both fixed in feb2c89. 30
