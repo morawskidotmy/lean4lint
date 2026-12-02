@@ -28,6 +28,10 @@ pub struct Declaration {
     pub kind: String,
     /// Whether the declaration carries `private`.
     pub is_private: bool,
+    /// Whether the declaration carries `@[...]` attributes. Attribute
+    /// users (`@[simp]`, `@[ext]`, ...) are referenced through
+    /// elaboration, not by name — never auto-flagged/deleted.
+    pub has_attributes: bool,
     /// Byte offset of the declaration's name identifier.
     pub name_pos: usize,
     /// Byte range of the full declaration node.
@@ -53,7 +57,7 @@ fn node_text<'a>(node: Node, source: &'a str) -> &'a str {
 /// Extract the simple name from an `identifier` child (joined with dots
 /// for dotted idents — the grammar emits dotted names as a single
 /// `_scanned_ident` token, so this is normally one component).
-fn name_of(node: Node, source: &str) -> Option<String> {
+pub fn name_of(node: Node, source: &str) -> Option<String> {
     let f = node.child_by_field_name("name")?;
     Some(node_text(f, source).trim().to_string())
 }
@@ -213,6 +217,14 @@ fn walk_decl_kind(
     } else {
         (start, node.end_byte())
     };
+    // Attribute presence: an `attributes` child of the declaration
+    // wrapper (`@[simp] theorem foo ...` shape).
+    let has_attributes = {
+        let mut c = owner.walk();
+        let found = owner.children(&mut c).any(|ch| ch.kind() == "attributes");
+        drop(c);
+        found
+    };
     let pos = node.start_position();
     out.push(Declaration {
         line: pos.row + 1,
@@ -221,6 +233,7 @@ fn walk_decl_kind(
         namespace: namespace.clone(),
         kind: kind.to_string(),
         is_private: has_private(owner, source),
+        has_attributes,
         name_pos,
         start_byte: start,
         end_byte: end,

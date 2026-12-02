@@ -288,6 +288,12 @@ pub fn project_analysis(
         if d.kind == "instance" {
             continue;
         }
+        // Same hazard class: `@[simp]`/`@[ext]`/... users are referenced
+        // through elaboration (simp sets, ext lemmas), invisible to
+        // syntax-level analysis. Never flag.
+        if d.has_attributes {
+            continue;
+        }
         let no_imports = imports[fidx].is_empty();
         let (code, message) = if !aggressive && !d.is_private && !no_imports {
             continue; // public API in an imported file: not flagged

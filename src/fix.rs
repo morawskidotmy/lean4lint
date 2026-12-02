@@ -9,7 +9,7 @@
 //!    detected and resolved (longest/earliest wins) so no edit can
 //!    corrupt another's offsets.
 
-use crate::ast::{collect_declarations, parse, Declaration};
+use crate::ast::{collect_declarations, name_of, parse, Declaration};
 use crate::lint::Diagnostic;
 use std::collections::{HashMap, HashSet};
 use tree_sitter::Node;
@@ -30,7 +30,12 @@ pub fn apply_fixes(path: &str, source: &str, diags: &[Diagnostic]) -> String {
                 }
             }
             "W292" => {
-                edits.push((source.len(), source.len(), "\n".into()));
+                // The file may have been emptied by decl removal (W292
+                // is computed against the current text); an empty file
+                // needs no trailing newline.
+                if !source.trim().is_empty() {
+                    edits.push((source.len(), source.len(), "\n".into()));
+                }
             }
             "F401" => {
                 if let Some((start, end)) = line_range(source, d.line) {
@@ -116,6 +121,18 @@ pub fn remove_flagged_decls(path: &str, source: &str, flagged: &[Diagnostic]) ->
         })
         .map(|d| d.line - 1)
         .collect();
+    // Nothing targets this file: skip the (expensive) parse entirely —
+    // UNLESS the file contains a `mutual` skeleton left by an earlier
+    // round (rare), which must be cleaned even with no targets.
+    if target_bytes.is_empty() && target_rows.is_empty() {
+        if !source.contains("mutual") {
+            return None;
+        }
+        let tree = parse(source)?;
+        let mut edits: Vec<(usize, usize)> = Vec::new();
+        collect_mutual_skeletons(tree.root_node(), source, &mut edits);
+        return apply_decl_edits(source, edits);
+    }
     let tree = parse(source)?;
     let root = tree.root_node();
     let decls = collect_declarations(root, source);
@@ -134,7 +151,7 @@ pub fn remove_flagged_decls(path: &str, source: &str, flagged: &[Diagnostic]) ->
     let mut mutual_all: Vec<(usize, usize)> = Vec::new(); // (start,end) of fully-deleted mutual blocks
     let mut member_rows: HashMap<usize, Vec<usize>> = HashMap::new(); // mutual block start -> member rows
     {
-        collect_mutual_blocks(root, &mut mutual_all);
+        collect_mutual_blocks(root, source, &mut mutual_all);
         for (mstart, mend) in &mutual_all {
             let entry = member_rows.entry(*mstart).or_default();
             for decl in &decls {
@@ -228,59 +245,12 @@ pub fn remove_flagged_decls(path: &str, source: &str, flagged: &[Diagnostic]) ->
             edits.push((*mstart, end));
         }
     }
-    // Also remove mutual skeletons left empty by earlier rounds
-    // (`mutual` marker immediately followed by `end` with no members).
-    {
-        let mut cursor = root.walk();
-        for child in root.children(&mut cursor) {
-            if child.kind() == "mutual" {
-                let start = child.end_byte(); // end of the `mutual` keyword
-                // Look ahead: next non-whitespace content should be `end`.
-                let rest = &source[start..];
-                let trimmed = rest.trim_start();
-                let gap = &source[start..start + (rest.len() - trimmed.len())];
-                // Empty skeleton: nothing but whitespace between the
-                // `mutual` keyword and the `end`. Match the whole word
-                // `end` (not a prefix of e.g. `endowment`).
-                let first_word = trimmed.split_whitespace().next().unwrap_or("");
-                if first_word == "end" && gap.trim().is_empty() {
-                    // Remove from the `mutual` keyword through the `end`
-                    // plus one newline.
-                    let word_start = rest.len() - trimmed.len();
-                    let end_pos = start + word_start + first_word.len();
-                    let mut end_pos = end_pos.min(source.len());
-                    if source.as_bytes().get(end_pos) == Some(&b'\n') {
-                        end_pos += 1;
-                    }
-                    edits.push((child.start_byte(), end_pos));
-                }
-            }
-        }
-    }
+    // Also remove mutual skeletons left empty by earlier rounds.
+    collect_mutual_skeletons(root, source, &mut edits);
     if edits.is_empty() {
         return None;
     }
-    // Overlap-safe single pass in ORIGINAL coordinates (same discipline
-    // as apply_edits): sort by start; an edit is skipped if it overlaps
-    // the previous one (earliest/first-come wins).
-    edits.sort_unstable();
-    edits.dedup();
-    let mut out = String::with_capacity(source.len());
-    let mut pos = 0usize;
-    for (start, end) in edits {
-        if start < pos {
-            continue; // overlap: first-come wins
-        }
-        out.push_str(&source[pos..start]);
-        pos = end.max(pos);
-    }
-    out.push_str(&source[pos..]);
-    // A file reduced to pure whitespace is better as an empty file
-    // (avoids a lone "\n" after deleting every declaration).
-    if out.trim().is_empty() {
-        return Some(String::new());
-    }
-    Some(out)
+    apply_decl_edits(source, edits)
 }
 
 /// Byte ranges of every ERROR/MISSING node in the tree. Used to refuse
@@ -308,6 +278,7 @@ fn collect_error_ranges(root: Node) -> Vec<(usize, usize)> {
 /// next top-level `end` node, paired in document order.
 fn collect_mutual_blocks(
     root: Node,
+    source: &str,
     blocks: &mut Vec<(usize, usize)>,
 ) {
     // The grammar's `mutual` node is a FLAT MARKER (spans only the
@@ -320,8 +291,14 @@ fn collect_mutual_blocks(
         match child.kind() {
             "mutual" => open.push(child.start_byte()),
             "end" => {
-                if let Some(start) = open.pop() {
-                    blocks.push((start, child.end_byte()));
+                // A `mutual` always closes with a BARE `end`; a named
+                // `end Foo` belongs to a namespace/section and must not
+                // be consumed here (deleting it would eat structure
+                // the mutual doesn't own).
+                if name_of(child, source).is_none() {
+                    if let Some(start) = open.pop() {
+                        blocks.push((start, child.end_byte()));
+                    }
                 }
             }
             _ => {}
@@ -329,9 +306,79 @@ fn collect_mutual_blocks(
     }
 }
 
+/// Detect mutual skeletons left by earlier rounds: a `mutual` marker
+/// with nothing but whitespace before the next token, when that token
+/// is the whole word `end`. Bare `end` → remove marker + end; named
+/// `end Foo` (invalid-input recovery) → remove only the marker line,
+/// keeping the named end for namespace balance.
+fn collect_mutual_skeletons(root: Node, source: &str, edits: &mut Vec<(usize, usize)>) {
+    let mut cursor = root.walk();
+    for child in root.children(&mut cursor) {
+        if child.kind() != "mutual" {
+            continue;
+        }
+        let start = child.end_byte(); // end of the `mutual` keyword
+        let rest = &source[start..];
+        let trimmed = rest.trim_start();
+        let gap = &source[start..start + (rest.len() - trimmed.len())];
+        let first_word = trimmed.split_whitespace().next().unwrap_or("");
+        if first_word != "end" || !gap.trim().is_empty() {
+            continue;
+        }
+        let word_start = rest.len() - trimmed.len();
+        let after_word = start + word_start + first_word.len();
+        let next_char = source[after_word..].trim_start().chars().next();
+        let bare_end = !matches!(next_char, Some(c) if c.is_alphanumeric() || c == '_');
+        if bare_end {
+            // Bare `end`: the skeleton is marker + end. Remove both,
+            // through the trailing newline.
+            let mut end_pos = after_word.min(source.len());
+            if source.as_bytes().get(end_pos) == Some(&b'\n') {
+                end_pos += 1;
+            }
+            edits.push((child.start_byte(), end_pos));
+        } else {
+            // Named `end Foo` (invalid-input recovery): remove ONLY
+            // the `mutual` keyword line — the named end stays for
+            // namespace balance.
+            let mut end_pos = start + (rest.len() - trimmed.len());
+            if source.as_bytes().get(end_pos) == Some(&b'\n') {
+                end_pos += 1;
+            }
+            edits.push((child.start_byte(), end_pos));
+        }
+    }
+}
+
+/// Apply deletion edits overlap-safely; None when nothing to do.
+fn apply_decl_edits(source: &str, mut edits: Vec<(usize, usize)>) -> Option<String> {
+    if edits.is_empty() {
+        return None;
+    }
+    edits.sort_unstable();
+    edits.dedup();
+    let mut out = String::with_capacity(source.len());
+    let mut pos = 0usize;
+    for (start, end) in edits {
+        if start < pos {
+            continue; // overlap: first-come wins
+        }
+        out.push_str(&source[pos..start]);
+        pos = end.max(pos);
+    }
+    out.push_str(&source[pos..]);
+    if out.trim().is_empty() {
+        return Some(String::new());
+    }
+    Some(out)
+}
+
 fn line_range(source: &str, line_no: usize) -> Option<(usize, usize)> {
+    // Byte offsets by scanning for '\n' directly: source.lines() drops
+    // the '\r' of CRLF breaks, which desyncs every line's start offset
+    // by 1 per preceding line (corrupting edits on line >= 2).
     let mut start = 0usize;
-    for (i, line) in source.lines().enumerate() {
+    for (i, line) in source.split('\n').enumerate() {
         let end = start + line.len();
         if i + 1 == line_no {
             return Some((start, end));

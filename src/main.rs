@@ -280,9 +280,10 @@ fn run_check(paths: &[PathBuf], fix: bool, strip_unused: bool, line_length: usiz
         }
         write!(
             out,
-            "\nFound {} diagnostic{} fixed; {} remaining\n",
+            "\nFound {} diagnostic{}; fixed {}; {} remaining\n",
             all.len(),
             if all.len() == 1 { "" } else { "s" },
+            all.len().saturating_sub(final_all.len()),
             final_all.len(),
         )?;
         if !final_all.is_empty() {
