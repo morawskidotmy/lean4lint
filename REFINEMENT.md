@@ -18,7 +18,12 @@ Focus: correctness on real-world Lean proofs (mathlib4 as ground truth).
       early-return kills silent CRLF→LF; fmt trailing blanks stripped;
       dead code removed; 30 tests green; mathlib Order validated)
 - [ ] Round 4
-- [ ] Round 5
+- [x] Round 5 (final): SHIP verdict. Oracle found 2 defects (F401 report
+      inconsistency between check/check --fix; dotted module resolution
+      never matching subdirectory files) — both fixed in feb2c89. 30
+      tests green. Corpus: E-PARSE 1111 (documented grammar limitation,
+      deletion-guarded), E501 10, F401 109 (up from 2 — dotted
+      resolution now correctly attributes subdirectory imports).
 - [ ] Round 6
 - [ ] Round 7
 - [ ] Round 8 (final): verify batch, accepted-risks list, ship/no-ship verdict
