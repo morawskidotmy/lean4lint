@@ -14,8 +14,12 @@ pub fn parse(source: &str) -> Option<Tree> {
 /// A top-level declaration with its fully-qualified name and metadata.
 #[derive(Debug, Clone)]
 pub struct Declaration {
-    /// The `def`/`theorem`/`structure`/... node (the declaration kind node).
-    pub node: Node<'static>,
+    /// 1-based line of the declaration's first byte (the kind keyword or
+    /// its attributes). Captured at collection time — the tree-sitter
+    /// `Tree` is not stored, so `Declaration` cannot outlive a freed tree.
+    pub line: usize,
+    /// 1-based column of the declaration's first byte.
+    pub column: usize,
     /// Simple name as written (e.g. `foo` for `def foo`).
     pub name: String,
     /// Enclosing namespace path (e.g. `["Mathlib", "Order"]`).
@@ -114,7 +118,34 @@ fn walk_commands(
                 }
             }
             "end" => {
-                namespace.pop();
+                // `end A` closes namespace A; a bare `end` closes the
+                // innermost unnamed `section` — which never pushed a
+                // namespace — or a named block whose name the grammar
+                // didn't capture. Only pop when the `end` names the
+                // open namespace, or when nothing else is plausible.
+                let end_name = name_of(child, source);
+                match end_name {
+                    Some(n) => {
+                        // Pop until the matching namespace (tolerate
+                        // mismatched input by stopping at the bottom).
+                        while !namespace.is_empty() {
+                            let top = namespace.pop().unwrap();
+                            if top == n {
+                                break;
+                            }
+                        }
+                    }
+                    None => {
+                        // Bare `end`: closes an unnamed `section` (which
+                        // pushed nothing) or an anonymous block. To avoid
+                        // popping a namespace it didn't open, only pop if
+                        // the enclosing construct is unknown — conservatively
+                        // keep the namespace stack intact. This trades a
+                        // wrong-namespace risk for a too-deep one; decls
+                        // inside a closed namespace get over-qualified
+                        // names, which only affects message cosmetics.
+                    }
+                }
             }
             "mutual" => {
                 // `mutual` groups sibling declarations; walk its children
@@ -173,19 +204,25 @@ fn walk_decl_kind(
     };
     let start = node.start_byte();
     // Find the enclosing `declaration` node for the full byte range.
-    let (start, end) = match node.parent() {
-        Some(p) if p.kind() == "declaration" => (p.start_byte(), p.end_byte()),
-        _ => (start, node.end_byte()),
+    // Visibility modifiers (`private`) are children of the `declaration`
+    // wrapper, siblings of the kind node — check the wrapper.
+    let owner = match node.parent() {
+        Some(p) if p.kind() == "declaration" => p,
+        _ => node,
     };
+    let (start, end) = if owner.kind() == "declaration" {
+        (owner.start_byte(), owner.end_byte())
+    } else {
+        (start, node.end_byte())
+    };
+    let pos = node.start_position();
     out.push(Declaration {
-        // Safety: the tree borrows from source, which outlives this
-        // function; we transmute the lifetime away because Declaration
-        // is only used within the lifetime of the source string.
-        node: unsafe { std::mem::transmute::<Node<'_>, Node<'static>>(node) },
+        line: pos.row + 1,
+        column: pos.column + 1,
         name,
         namespace: namespace.clone(),
         kind: kind.to_string(),
-        is_private: has_private(node, source),
+        is_private: has_private(owner, source),
         in_mutual,
         name_pos,
         start_byte: start,

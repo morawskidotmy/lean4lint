@@ -1,11 +1,17 @@
 //! Autofix: remove flagged imports and declarations, strip trailing
 //! whitespace, collapse blank runs, ensure trailing newline.
 //!
-//! Safety invariant: declaration deletion is driven exclusively by the
-//! vetted diagnostic list (the exact diagnostics shown to the user).
+//! Safety invariants:
+//! 1. Declaration deletion is driven exclusively by the vetted
+//!    diagnostic list (the exact diagnostics shown to the user).
+//! 2. All edits are computed against the ORIGINAL source coordinates
+//!    and applied in a single left-to-right pass; overlapping edits are
+//!    detected and resolved (longest/earliest wins) so no edit can
+//!    corrupt another's offsets.
 
 use crate::ast::{collect_declarations, parse};
 use crate::lint::Diagnostic;
+use std::collections::HashSet;
 
 /// Apply fixes for the given diagnostics to the source text.
 pub fn apply_fixes(path: &str, source: &str, diags: &[Diagnostic]) -> String {
@@ -17,28 +23,63 @@ pub fn apply_fixes(path: &str, source: &str, diags: &[Diagnostic]) -> String {
         }
         match d.code.as_str() {
             "W291" | "W293" => {
-                if let Some(line_range) = line_range(source, d.line) {
-                    let line = &source[line_range.0..line_range.1];
-                    let trimmed = line.trim_end();
-                    edits.push((line_range.0 + trimmed.len(), line_range.1, String::new()));
+                if let Some((start, end)) = line_range(source, d.line) {
+                    let trimmed_len = source[start..end].trim_end().len();
+                    edits.push((start + trimmed_len, end, String::new()));
                 }
             }
             "W292" => {
                 edits.push((source.len(), source.len(), "\n".into()));
             }
             "F401" => {
-                if let Some(line_range) = line_range(source, d.line) {
+                if let Some((start, end)) = line_range(source, d.line) {
+                    let line_text = &source[start..end];
+                    // `public import` is API: downstream packages rely on
+                    // the transitive re-export. Never auto-remove.
+                    if line_text.trim_start().contains("public import")
+                        || line_text.trim_start().starts_with("public")
+                    {
+                        continue;
+                    }
                     // Delete the whole import line including its newline.
-                    let end = (line_range.1 + 1).min(source.len());
-                    edits.push((line_range.0, end, String::new()));
+                    let end = (end + 1).min(source.len());
+                    edits.push((start, end, String::new()));
                 }
             }
             _ => {}
         }
     }
 
-    let mut out = splice(source, &mut edits);
-    out = collapse_blank_runs(&out);
+    let out = apply_edits(source, &edits);
+    collapse_blank_runs(&out)
+}
+
+/// Apply non-overlapping edits in a single pass. Overlaps are resolved
+/// by keeping the edit that starts earlier and discarding any edit that
+/// would overlap it (first-come-wins in sorted order). All positions
+/// refer to the ORIGINAL text, so no offset staleness is possible.
+fn apply_edits(source: &str, edits: &[(usize, usize, String)]) -> String {
+    let mut sorted: Vec<&(usize, usize, String)> = edits.iter().collect();
+    // Sort by start; zero-width insertions (start == end) before
+    // deletions at the same position.
+    sorted.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+
+    let mut out = String::with_capacity(source.len());
+    let mut pos = 0usize; // current byte in the original source
+    for (start, end, text) in sorted {
+        if *start < pos {
+            // Overlaps an already-applied edit: skip (first wins).
+            continue;
+        }
+        if *end > source.len() {
+            continue;
+        }
+        // Copy unchanged text up to this edit.
+        out.push_str(&source[pos..*start]);
+        out.push_str(text);
+        pos = (*end).max(*start);
+    }
+    out.push_str(&source[pos.min(source.len())..]);
     out
 }
 
@@ -58,7 +99,7 @@ pub fn remove_flagged_decls(path: &str, source: &str, flagged: &[Diagnostic]) ->
     let decls = collect_declarations(root, source);
     let mut edits: Vec<(usize, usize)> = Vec::new();
     for decl in &decls {
-        if target_rows.contains(&decl.node.start_position().row) {
+        if target_rows.contains(&(decl.line - 1)) {
             let mut end = decl.end_byte;
             // Swallow exactly one following newline.
             if source.as_bytes().get(end) == Some(&b'\n') {
@@ -79,8 +120,6 @@ pub fn remove_flagged_decls(path: &str, source: &str, flagged: &[Diagnostic]) ->
     Some(out)
 }
 
-use std::collections::HashSet;
-
 fn line_range(source: &str, line_no: usize) -> Option<(usize, usize)> {
     let mut start = 0usize;
     for (i, line) in source.lines().enumerate() {
@@ -94,14 +133,11 @@ fn line_range(source: &str, line_no: usize) -> Option<(usize, usize)> {
 }
 
 fn splice(source: &str, edits: &mut [(usize, usize, String)]) -> String {
-    edits.sort_by(|a, b| b.0.cmp(&a.0));
-    let mut out = source.to_string();
-    for (start, end, text) in edits.iter() {
-        if start <= end && *end <= out.len() {
-            out.replace_range(start..end, text);
-        }
-    }
-    out
+    apply_edits_owned(source, edits)
+}
+
+fn apply_edits_owned(source: &str, edits: &[(usize, usize, String)]) -> String {
+    apply_edits(source, edits)
 }
 
 fn collapse_blank_runs(source: &str) -> String {
@@ -123,5 +159,69 @@ fn collapse_blank_runs(source: &str) -> String {
         String::new()
     } else {
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overlapping_w291_f401_edits() {
+        // The corruption case: trailing-whitespace trim + whole-line
+        // delete on the same line must yield the line fully removed.
+        let src = "import Foo   \ndef x := 1\n";
+        let diags = vec![
+            Diagnostic {
+                file: "t.lean".into(),
+                line: 1,
+                column: 11,
+                code: "F401".into(),
+                message: String::new(),
+                fixable: true,
+                decl_start_byte: None,
+            },
+            Diagnostic {
+                file: "t.lean".into(),
+                line: 1,
+                column: 11,
+                code: "W291".into(),
+                message: String::new(),
+                fixable: true,
+                decl_start_byte: None,
+            },
+        ];
+        let fixed = apply_fixes("t.lean", src, &diags);
+        assert_eq!(fixed, "def x := 1\n", "overlap corrupted the file");
+    }
+
+    #[test]
+    fn stale_diag_line_deletes_nothing() {
+        let src = "def a : Nat := 1\ndef b : Nat := 2\n";
+        let diag = Diagnostic {
+            file: "x.lean".into(),
+            line: 99,
+            column: 1,
+            code: "U001".into(),
+            message: String::new(),
+            fixable: true,
+            decl_start_byte: Some(17), // past the actual content
+        };
+        assert_eq!(remove_flagged_decls("x.lean", src, &[diag]), None);
+    }
+
+    #[test]
+    fn edits_at_eof() {
+        let src = "def a := 1";
+        let diags = vec![Diagnostic {
+            file: "t.lean".into(),
+            line: 1,
+            column: 1,
+            code: "W292".into(),
+            message: String::new(),
+            fixable: true,
+            decl_start_byte: None,
+        }];
+        assert_eq!(apply_fixes("t.lean", src, &diags), "def a := 1\n");
     }
 }

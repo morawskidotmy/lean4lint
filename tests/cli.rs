@@ -1,4 +1,18 @@
 //! End-to-end CLI tests using curated fixtures.
+//!
+//! Coverage map (what guards what):
+//! - unused_decl_flagged_and_fixed      — U001 flag+fix, transitive dead code
+//! - public_api_in_imported_file        — library/script mode split
+//! - cross_file_import_resolution       — F401 project-mode, exit codes
+//! - dotted_reference_counts_as_use     — `Ns.member` component crediting
+//! - mutual_group_kept_atomic           — mutual members not false-positived
+//! - private_decl_flagged_u002          — U002 path, library default
+//! - whitespace_rule_codes              — W191/E501/W303/W292 presence
+//! - fix_unused_import_with_trailing_ws — splice overlap safety (W291+F401)
+//! - example_and_instance_never_flagged — anonymous decls
+//! - fmt_and_min                        — formatter + minifier basics
+//! - cli_error_paths                    — gather/fmt --check exit codes
+//! - minify_mathlib_smoke               — line preservation on real corpus
 
 use std::process::Command;
 
@@ -23,7 +37,13 @@ fn run(args: &[&str], cwd: &str) -> (String, i32) {
 }
 
 fn tmpdir(name: &str) -> String {
-    let d = format!("{}/lean4lint-test-{name}", std::env::temp_dir().display());
+    // pid suffix: two concurrent test runs (dev + CI, two worktrees)
+    // must not delete each other's fixtures.
+    let d = format!(
+        "{}/lean4lint-test-{name}-{}",
+        std::env::temp_dir().display(),
+        std::process::id()
+    );
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
     d
@@ -37,20 +57,16 @@ fn unused_decl_flagged_and_fixed() {
         "def used1 : Nat := 1\ndef unusedHelper : Nat := 2\ndef wrapper : Nat := used1\n",
     )
     .unwrap();
-    // Default (non-aggressive): private decls and import-free script
-    // files get flagged. This file has no imports => script mode.
+    // No imports => script mode: ALL unreferenced decls flagged (U001).
+    // `wrapper` is unreferenced (its body using used1 doesn't count);
     let (out, code) = run(&["check", "."], &d);
     assert_eq!(code, 1);
     assert!(out.contains("U001"), "missing U001 in:\n{out}");
     assert!(out.contains("unusedHelper"));
-    // `wrapper` is unreferenced too (its body using used1 doesn't count);
-    // deleting it is correct — used1 survives as it's referenced by wrapper.
     assert!(out.contains("`wrapper`"), "wrapper should be flagged:\n{out}");
-    // Aggressive fix removes both wrapper and unusedHelper. Fixing
-    // iterates to a fixed point: after wrapper dies, nothing references
-    // used1 either, so all three go — the file becomes empty. That is
-    // the correct transitive dead-code semantics for a file with no
-    // entry point.
+    // Fix iterates to a fixed point: after wrapper dies, nothing
+    // references used1 either — the file empties. Correct transitive
+    // dead-code semantics for a file with no entry point.
     let (_, code2) = run(&["check", ".", "--fix", "--strip-unused"], &d);
     assert_eq!(code2, 0);
     let fixed = std::fs::read_to_string(format!("{}/A.lean", d)).unwrap();
@@ -68,9 +84,9 @@ fn public_api_in_imported_file_not_flagged() {
         "import Defs\ntheorem t : Nat := helper\n",
     )
     .unwrap();
-    // Project mode: Defs.lean's helper is referenced from Use.lean; t is
-    // unreferenced but Use.lean imports something (library file), so
-    // only private decls are flagged by default.
+    // Project mode: helper is referenced from Use.lean; t is
+    // unreferenced but Use.lean imports (library file), so only
+    // private decls are flagged by default.
     let (out, code) = run(&["check", "."], &d);
     assert_eq!(code, 0, "false positive:\n{out}");
 }
@@ -84,20 +100,38 @@ fn cross_file_import_resolution() {
         "import Defs\nimport Missing.Stuff\ntheorem t : Nat := helper\n",
     )
     .unwrap();
-    // `import Defs` is used (helper referenced); `Missing.Stuff` is not
-    // a project file and its components never referenced => F401.
     let (out, code) = run(&["check", "."], &d);
+    // Pre-fix: F401 present => exit 1.
+    assert_eq!(code, 1, "lint failure must exit 1:\n{out}");
     assert!(out.contains("Missing.Stuff"), "missing F401 for Missing.Stuff:\n{out}");
     assert!(
         !out.contains("`import Defs` appears unused"),
         "used import flagged:\n{out}"
     );
-    let _ = code;
-    // Fix removes only the unused import.
-    let (_, _) = run(&["check", ".", "--fix"], &d);
+    let (_, code2) = run(&["check", ".", "--fix"], &d);
+    assert_eq!(code2, 0, "--fix run must exit 0");
     let fixed = std::fs::read_to_string(format!("{}/Use.lean", d)).unwrap();
     assert!(fixed.contains("import Defs"), "removed used import:\n{fixed}");
-    assert!(!fixed.contains("Missing.Stuff"), "kept unused import:\n{fixed}");
+    // Missing.Stuff is external (source not in the project): flagged but
+    // NEVER auto-removed — name heuristics can't prove disuse safely.
+    assert!(
+        fixed.contains("import Missing.Stuff"),
+        "external import auto-removed (unsafe):\n{fixed}"
+    );
+}
+
+#[test]
+fn dotted_reference_counts_as_use() {
+    let d = tmpdir("dot");
+    std::fs::write(format!("{}/Defs.lean", d), "def helper : Nat := 42\n").unwrap();
+    // Qualified-only usage: `Defs.helper` must credit `helper`.
+    std::fs::write(
+        format!("{}/Use.lean", d),
+        "import Defs\ntheorem t : Nat := Defs.helper\n",
+    )
+    .unwrap();
+    let (out, code) = run(&["check", "."], &d);
+    assert_eq!(code, 0, "dotted ref not credited:\n{out}");
 }
 
 #[test]
@@ -108,14 +142,81 @@ fn mutual_group_kept_atomic() {
         "mutual\ndef isEven (n : Nat) : Bool := match n with | 0 => true | n+1 => isOdd n\ndef isOdd (n : Nat) : Bool := match n with | 0 => false | n+1 => isEven n\nend\ntheorem both : Bool := isEven 2 && isOdd 3\n",
     )
     .unwrap();
-    // `both` is unreferenced in a script file (no imports) => flagged is
-    // CORRECT under script semantics; but mutual members reference each
-    // other, so they must NOT be flagged.
+    // Script file (no imports): `both` is unreferenced => flagged U001,
+    // exactly once. Mutual members reference each other => NOT flagged.
+    // Asserting the positive also pins that the parse succeeded at all
+    // (a grammar regression would flag 0 or 3 decls, not exactly 1).
     let (out, _code) = run(&["check", "."], &d);
     assert!(
-        !out.contains("isEven") && !out.contains("isOdd"),
-        "mutual members flagged:\n{out}"
+        out.contains("`both`"),
+        "unreferenced `both` not flagged:\n{out}"
     );
+    assert_eq!(
+        out.matches("U001").count(),
+        1,
+        "expected exactly one U001 (both), mutual members must not be flagged:\n{out}"
+    );
+}
+
+#[test]
+fn private_decl_flagged_u002() {
+    let d = tmpdir("priv");
+    std::fs::write(
+        format!("{}/L.lean", d),
+        "import Foo\nprivate def hidden : Nat := 1\ndef visible : Nat := 2\n",
+    )
+    .unwrap();
+    // Library file (has imports): private unreferenced decls => U002;
+    // public decls survive by default.
+    let (out, code) = run(&["check", "."], &d);
+    assert_eq!(code, 1);
+    assert!(out.contains("U002"), "private decl not flagged U002:\n{out}");
+    assert!(out.contains("hidden"));
+    assert!(!out.contains("visible"), "public decl flagged by default:\n{out}");
+}
+
+#[test]
+fn whitespace_rule_codes() {
+    let d = tmpdir("ws");
+    // Tab indent (W191), 101+ char line (E501), 3+ blank run (W303),
+    // no trailing newline (W292).
+    let long_line = format!("\tdef x : Nat := {}\n", "1".repeat(90));
+    std::fs::write(
+        format!("{}/W.lean", d),
+        format!("{long_line}\n\n\ndef y := 2"),
+    )
+    .unwrap();
+    let (out, code) = run(&["check", "W.lean"], &d);
+    assert_eq!(code, 1);
+    for c in ["W191", "E501", "W303", "W292"] {
+        assert!(out.contains(c), "missing {c}:\n{out}");
+    }
+}
+
+#[test]
+fn fix_unused_import_with_trailing_ws() {
+    // Regression: W291 (trim) + F401 (line delete) on the same line
+    // used to overlap-splice and corrupt the next line. Foo.lean exists
+    // so the import resolves (resolvable imports are the fixable kind).
+    let d = tmpdir("impws");
+    std::fs::write(format!("{}/Foo.lean", d), "def unused : Nat := 0\n").unwrap();
+    std::fs::write(format!("{}/A.lean", d), "import Foo   \ndef x := 1\n").unwrap();
+    let (out, code) = run(&["check", ".", "--fix"], &d);
+    assert_eq!(code, 0, "{out}");
+    let fixed = std::fs::read_to_string(format!("{}/A.lean", d)).unwrap();
+    assert_eq!(fixed, "def x := 1\n", "corrupted by overlapping edits");
+}
+
+#[test]
+fn example_and_instance_never_flagged() {
+    let d = tmpdir("anon");
+    std::fs::write(
+        format!("{}/I.lean", d),
+        "example : Nat := 1\nclass Foo where bar : Nat\ninstance : Foo where bar := 1\n",
+    )
+    .unwrap();
+    let (out, code) = run(&["check", "."], &d);
+    assert_eq!(code, 0, "anonymous decls flagged:\n{out}");
 }
 
 #[test]
@@ -132,35 +233,99 @@ fn fmt_and_min() {
         "def  a : Nat := 1\n\n\ndef  b : String := \"keep -- me\"\n"
     );
     let (out, _) = run(&["min", "--level", "comments", "F.lean"], &d);
-    assert!(out.contains("def  b : String := \"keep -- me\""), "string damaged:\n{out}");
+    assert!(
+        out.contains("def  b : String := \"keep -- me\""),
+        "string damaged:\n{out}"
+    );
     let (out2, _) = run(&["min", "--level", "blank", "F.lean"], &d);
     assert!(!out2.contains("\n\n\n"), "blank run survived:\n{out2}");
 }
 
 #[test]
-fn example_and_instance_never_flagged() {
-    let d = tmpdir("anon");
-    std::fs::write(
-        format!("{}/I.lean", d),
-        "example : Nat := 1\nclass Foo where bar : Nat\ninstance : Foo where bar := 1\n",
-    )
-    .unwrap();
-    let (out, code) = run(&["check", "."], &d);
-    assert_eq!(code, 0, "anonymous decls flagged:\n{out}");
+fn cli_error_paths() {
+    let d = tmpdir("clierr");
+    // Empty dir: no .lean files => error.
+    assert_ne!(run(&["check", "."], &d).1, 0, "empty dir must fail");
+    // Non-lean file argument.
+    std::fs::write(format!("{}/x.txt", d), "hi").unwrap();
+    assert_ne!(run(&["check", "x.txt"], &d).1, 0, "non-lean must fail");
+    // Missing file.
+    assert_ne!(run(&["check", "nope.lean"], &d).1, 0, "missing must fail");
+    // fmt --check on a CLEAN file must exit 0 (CI-breaker if inverted).
+    std::fs::write(format!("{}/ok.lean", d), "def a := 1\n").unwrap();
+    assert_eq!(
+        run(&["fmt", "--check", "ok.lean"], &d).1,
+        0,
+        "fmt --check clean file must exit 0"
+    );
 }
 
 #[test]
 fn minify_mathlib_smoke() {
-    // Minifier must not corrupt a real mathlib file: output stays
-    // line-structured and keeps all declaration keywords.
-    let src = std::fs::read_to_string("/tmp/opencode/mathlib4/Mathlib/Order/Basic.lean");
-    let Ok(src) = src else { return }; // skip if corpus absent
+    // Minifier contract: line-preserving outside comments/blanks. Every
+    // non-blank, non-comment source line must survive verbatim.
+    const PATH: &str = "/tmp/opencode/mathlib4/Mathlib/Order/Basic.lean";
+    let Ok(src) = std::fs::read_to_string(PATH) else {
+        eprintln!("SKIP: mathlib corpus not found at {PATH}");
+        return;
+    };
     let d = tmpdir("mmsmoke");
-    let p = format!("{}/Basic.lean", d);
-    std::fs::write(&p, &src).unwrap();
-    let (out, code) = run(&["min", "--level", "blank", &format!("Basic.lean")], &d);
+    std::fs::write(format!("{}/Basic.lean", d), &src).unwrap();
+    let (out, code) = run(&["min", "--level", "blank", "Basic.lean"], &d);
     assert_eq!(code, 0, "{out}");
-    let def_count_src = src.matches("\ndef ").count() + src.matches("\ntheorem ").count();
-    let def_count_out = out.matches("\ndef ").count() + out.matches("\ntheorem ").count();
-    assert_eq!(def_count_src, def_count_out, "minifier lost declarations");
+    // Filter out content lines: blanks, `--` line comments, and lines
+    // inside `/- ... -/` block comments (block state tracked across
+    // lines; single-line `/-- doc -/` and `/-! doc -/` are comments too).
+    let mut in_block = false;
+    let mut content: Vec<&str> = Vec::new();
+    for l in src.lines() {
+        let mut rest = l;
+        let mut has_content = false;
+        loop {
+            if in_block {
+                match rest.find("-/") {
+                    Some(i) => {
+                        in_block = false;
+                        rest = &rest[i + 2..];
+                    }
+                    None => break, // whole line inside a block comment
+                }
+            } else if rest.trim_start().starts_with("--") {
+                break; // line comment: no content from here
+            } else {
+                match rest.find("/-") {
+                    Some(i) => {
+                        has_content |= !rest[..i].trim().is_empty();
+                        in_block = true;
+                        rest = &rest[i + 2..];
+                    }
+                    None => {
+                        has_content |= !rest.trim().is_empty();
+                        break;
+                    }
+                }
+            }
+        }
+        if has_content {
+            content.push(l);
+        }
+    }
+    let missing: Vec<&str> = content
+        .iter()
+        .copied()
+        // Lines whose only non-attribute tail is a line comment survive
+        // as their attribute prefix; check the pre-comment prefix. Skip
+        // lines that are entirely a comment (prefix empty after trim).
+        .filter_map(|l| {
+            let prefix = l.split("--").next().unwrap_or(l).trim_end();
+            if prefix.is_empty() { None } else { Some(prefix) }
+        })
+        .filter(|prefix| !out.contains(prefix))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "minifier dropped/altered {} lines, e.g. {:?}",
+        missing.len(),
+        missing.first()
+    );
 }

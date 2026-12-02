@@ -28,6 +28,11 @@ pub struct Diagnostic {
     pub code: String,
     pub message: String,
     pub fixable: bool,
+    /// Byte offset of the flagged declaration's first byte in its file
+    /// (U001/U002 only). The fixer matches on this instead of the line
+    /// number, so whitespace fixes applied earlier cannot shift lines and
+    /// cause the wrong declaration to be deleted.
+    pub decl_start_byte: Option<usize>,
 }
 
 impl std::fmt::Display for Diagnostic {
@@ -49,14 +54,15 @@ pub fn lint_file(path: &str, source: &str, line_length: usize) -> Vec<Diagnostic
     let root = tree.root_node();
 
     // Parse errors: the analyzer sees only what the grammar understands.
-    for err in collect_error_nodes(root) {
+    for (row, col) in collect_error_nodes(root) {
         diags.push(Diagnostic {
             file: path.to_string(),
-            line: err.start_position().row + 1,
-            column: err.start_position().column + 1,
+            line: row + 1,
+            column: col + 1,
             code: "E-PARSE".into(),
             message: "syntax not understood by the grammar; analysis may be incomplete".into(),
             fixable: false,
+            decl_start_byte: None,
         });
     }
 
@@ -152,15 +158,22 @@ pub fn project_analysis(
                 Some(_) => true, // self-import or unresolved weirdness
                 None => {
                     // Not a project file: it's an external/library import
-                    // (e.g. `import Mathlib.Order.Basic` without the source
-                    // tree present). Only flag when its last component is
-                    // never referenced anywhere in the project.
-                    let last = module.rsplit('.').next().unwrap_or(module);
-                    let referenced = refs.contains_key(last);
+                    // (e.g. `import Mathlib.Order.ModularLattice` without
+                    // that module's source in the analyzed tree). Name
+                    // heuristics can't prove disuse here — Mathlib usage
+                    // like `IsModularLattice` never contains the bare
+                    // component. Report only when NO component appears in
+                    // any reference, and never auto-fix.
+                    let components: Vec<&str> = module.split('.').collect();
+                    let referenced = components.iter().any(|c| refs.contains_key(*c));
                     referenced
                 }
             };
             if !used {
+                // Unresolved external imports are never fixable: the
+                // module's source is not in the analyzed tree, so "unused"
+                // is a heuristic, not a fact.
+                let fixable = resolved.is_some();
                 out.push((
                     fidx,
                     Diagnostic {
@@ -168,8 +181,15 @@ pub fn project_analysis(
                         line: *line,
                         column: 1,
                         code: "F401".into(),
-                        message: format!("`import {module}` appears unused"),
-                        fixable: true,
+                        message: if fixable {
+                            format!("`import {module}` appears unused")
+                        } else {
+                            format!(
+                                "`import {module}` appears unused (module source not in project; verify manually)"
+                            )
+                        },
+                        fixable,
+                        decl_start_byte: None,
                     },
                 ));
             }
@@ -250,11 +270,12 @@ pub fn project_analysis(
             i,
             Diagnostic {
                 file: files[fidx].0.clone(),
-                line: d.node.start_position().row + 1,
-                column: d.node.start_position().column + 1,
+                line: d.line,
+                column: d.column,
                 code: code.into(),
                 message,
                 fixable: true,
+                decl_start_byte: Some(d.start_byte),
             },
         ));
     }
@@ -300,6 +321,7 @@ fn imports_lint_file_local(path: &str, source: &str, root: Node, diags: &mut Vec
             code: "F401".into(),
             message: format!("`import {full}` appears unused"),
             fixable: true,
+        decl_start_byte: None,
         });
     }
 }
@@ -337,6 +359,7 @@ fn whitespace_lint(path: &str, source: &str, line_length: usize, diags: &mut Vec
                 code: code.into(),
                 message: "trailing whitespace".into(),
                 fixable: true,
+            decl_start_byte: None,
             });
         }
         if line.starts_with('\t') {
@@ -347,6 +370,7 @@ fn whitespace_lint(path: &str, source: &str, line_length: usize, diags: &mut Vec
                 code: "W191".into(),
                 message: "tab character in indentation".into(),
                 fixable: true,
+            decl_start_byte: None,
             });
         }
         let vis = line.chars().count();
@@ -358,6 +382,7 @@ fn whitespace_lint(path: &str, source: &str, line_length: usize, diags: &mut Vec
                 code: "E501".into(),
                 message: format!("line too long ({vis} > {line_length})"),
                 fixable: false,
+            decl_start_byte: None,
             });
         }
         if line.trim().is_empty() {
@@ -370,6 +395,7 @@ fn whitespace_lint(path: &str, source: &str, line_length: usize, diags: &mut Vec
                     code: "W303".into(),
                     message: "more than 2 consecutive blank lines".into(),
                     fixable: true,
+                decl_start_byte: None,
                 });
             }
         } else {
@@ -385,12 +411,15 @@ fn whitespace_lint(path: &str, source: &str, line_length: usize, diags: &mut Vec
             code: "W292".into(),
             message: "no newline at end of file".into(),
             fixable: true,
+        decl_start_byte: None,
         });
     }
 }
 
-/// Collect ERROR/MISSING nodes (up to 5) for reporting.
-fn collect_error_nodes(root: Node) -> Vec<Node<'static>> {
+/// Collect positions of ERROR/MISSING nodes (up to 5) for reporting.
+/// Returns (row, col) pairs captured while the tree is alive — no nodes
+/// are stored, so nothing can outlive the tree.
+fn collect_error_nodes(root: Node) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
@@ -398,7 +427,8 @@ fn collect_error_nodes(root: Node) -> Vec<Node<'static>> {
             break;
         }
         if node.is_error() || node.is_missing() {
-            out.push(unsafe { std::mem::transmute::<Node<'_>, Node<'static>>(node) });
+            let pos = node.start_position();
+            out.push((pos.row, pos.column));
             continue;
         }
         let mut cursor = node.walk();
