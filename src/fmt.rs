@@ -10,12 +10,17 @@
 //! left byte-identical apart from trailing whitespace.
 
 /// Format a Lean source file. Returns the formatted source.
+/// CRLF-aware: each line's original terminator (`\r\n` or `\n`) is
+/// preserved — a whitespace-only formatter must never silently change
+/// a file's line-ending convention.
 pub fn format_source(source: &str) -> String {
     let mut out = String::with_capacity(source.len() + 16);
     let mut blank = 0usize;
     let mut wrote_any = false;
     let mut last_content_end = 0usize;
-    for line in source.lines() {
+    for part in source.split('\n') {
+        let had_cr = part.ends_with('\r');
+        let line = if had_cr { &part[..part.len() - 1] } else { part };
         // Replace tab indentation with 2-space units, strip trailing ws.
         let indent_end = line.len() - line.trim_start_matches([' ', '\t']).len();
         let indent = &line[..indent_end];
@@ -30,6 +35,9 @@ pub fn format_source(source: &str) -> String {
             // Emit at most 2 consecutive blank lines; trailing blanks at
             // EOF are trimmed after the loop (W391 semantics).
             if blank <= 2 && wrote_any {
+                if had_cr {
+                    out.push('\r');
+                }
                 out.push('\n');
             }
             continue;
@@ -39,6 +47,9 @@ pub fn format_source(source: &str) -> String {
         blank = 0;
         out.push_str(&indent_fixed);
         out.push_str(rest.trim_end());
+        if had_cr {
+            out.push('\r');
+        }
         out.push('\n');
         wrote_any = true;
         last_content_end = out.len();

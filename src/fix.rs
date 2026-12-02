@@ -25,8 +25,14 @@ pub fn apply_fixes(path: &str, source: &str, diags: &[Diagnostic]) -> String {
         match d.code.as_str() {
             "W291" | "W293" => {
                 if let Some((start, end)) = line_range(source, d.line) {
-                    let trimmed_len = source[start..end].trim_end().len();
-                    edits.push((start + trimmed_len, end, String::new()));
+                    // trim_end() also eats a CRLF's '\r' (it IS trailing
+                    // whitespace to Rust), which would drop this line's
+                    // CR terminator. Trim only spaces/tabs, and leave
+                    // the '\r' for collapse_blank_runs to re-emit.
+                    let content_end = source[start..end]
+                        .trim_end_matches([' ', '\t'])
+                        .len();
+                    edits.push((start + content_end, end, String::new()));
                 }
             }
             "W292" => {
@@ -47,7 +53,13 @@ pub fn apply_fixes(path: &str, source: &str, diags: &[Diagnostic]) -> String {
                     {
                         continue;
                     }
-                    // Delete the whole import line including its newline.
+                    // Delete the whole import line including its line
+                    // break (CRLF-aware: swallow a trailing '\r' too,
+                    // or the next line starts with an orphaned '\r').
+                    let mut end = end;
+                    if source.as_bytes().get(end) == Some(&b'\r') {
+                        end += 1;
+                    }
                     let end = (end + 1).min(source.len());
                     edits.push((start, end, String::new()));
                 }
@@ -221,9 +233,21 @@ pub fn remove_flagged_decls(path: &str, source: &str, flagged: &[Diagnostic]) ->
             // unrelated code (error recovery is untrustworthy).
             continue;
         }
+        if hit && sweeps_top_level_command(source, decl.start_byte, decl.end_byte) {
+            // Tree-sitter error recovery can absorb a following
+            // top-level command into this decl's node (e.g. trailing
+            // garbage parsed as an application argument, with no ERROR
+            // node produced). Deleting the node's full range would
+            // silently remove that command. Refuse; manual deletion.
+            continue;
+        }
         if hit {
             let mut end = decl.end_byte;
-            // Swallow exactly one following newline.
+            // Swallow exactly one following line break (CRLF-aware:
+            // the byte at `end` is '\r' on Windows-line-ending files).
+            if source.as_bytes().get(end) == Some(&b'\r') {
+                end += 1;
+            }
             if source.as_bytes().get(end) == Some(&b'\n') {
                 end += 1;
             }
@@ -239,6 +263,9 @@ pub fn remove_flagged_decls(path: &str, source: &str, flagged: &[Diagnostic]) ->
             .any(|&(es, ee)| *mstart < ee && *mend > es)
         {
             let mut end = *mend;
+            if source.as_bytes().get(end) == Some(&b'\r') {
+                end += 1;
+            }
             if source.as_bytes().get(end) == Some(&b'\n') {
                 end += 1;
             }
@@ -257,6 +284,31 @@ pub fn remove_flagged_decls(path: &str, source: &str, flagged: &[Diagnostic]) ->
 /// deleting through regions the parser did not understand: a decl whose
 /// range overlaps an error node may actually extend to EOF in the
 /// parser's view, so deleting it would sweep away unrelated code.
+/// True when deleting byte range [start, end) would also remove a
+/// line-starting top-level command other than the declaration's own
+/// first line. Happens when tree-sitter error recovery absorbs a
+/// following command into the decl's node without producing an ERROR
+/// node — the range then covers more than the user was told would go.
+fn sweeps_top_level_command(source: &str, start: usize, end: usize) -> bool {
+    const COMMANDS: &[&str] = &[
+        "import", "open", "set_option", "def", "theorem", "lemma", "abbrev",
+        "instance", "axiom", "opaque", "structure", "class", "inductive",
+        "namespace", "section", "mutual", "end", "example",
+    ];
+    // Skip the decl's own first line — only LATER lines matter.
+    let region = &source[start..end.min(source.len())];
+    region.lines().skip(1).any(|l| {
+        let t = l.trim_start();
+        COMMANDS.iter().any(|c| {
+            t.starts_with(c)
+                && t[c.len()..]
+                    .chars()
+                    .next()
+                    .is_none_or(|n| n.is_whitespace() || n == '.' || n == '_')
+        })
+    })
+}
+
 fn collect_error_ranges(root: Node) -> Vec<(usize, usize)> {
     fn walk(node: Node, out: &mut Vec<(usize, usize)>) {
         if node.is_error() || node.is_missing() {
@@ -333,6 +385,9 @@ fn collect_mutual_skeletons(root: Node, source: &str, edits: &mut Vec<(usize, us
             // Bare `end`: the skeleton is marker + end. Remove both,
             // through the trailing newline.
             let mut end_pos = after_word.min(source.len());
+            if source.as_bytes().get(end_pos) == Some(&b'\r') {
+                end_pos += 1;
+            }
             if source.as_bytes().get(end_pos) == Some(&b'\n') {
                 end_pos += 1;
             }
@@ -342,6 +397,9 @@ fn collect_mutual_skeletons(root: Node, source: &str, edits: &mut Vec<(usize, us
             // the `mutual` keyword line — the named end stays for
             // namespace balance.
             let mut end_pos = start + (rest.len() - trimmed.len());
+            if source.as_bytes().get(end_pos) == Some(&b'\r') {
+                end_pos += 1;
+            }
             if source.as_bytes().get(end_pos) == Some(&b'\n') {
                 end_pos += 1;
             }
@@ -389,18 +447,38 @@ fn line_range(source: &str, line_no: usize) -> Option<(usize, usize)> {
 }
 
 fn collapse_blank_runs(source: &str) -> String {
+    // CRLF-aware: split on '\n' (not lines(), which strips '\r') so
+    // each line's original terminator is preserved — a whitespace fix
+    // on one line must never silently convert the whole file to LF.
     let mut out = String::with_capacity(source.len());
     let mut blank = 0usize;
-    for line in source.lines() {
+    for part in source.split('\n') {
+        let had_cr = part.ends_with('\r');
+        let line = if had_cr { &part[..part.len() - 1] } else { part };
         if line.trim().is_empty() {
             blank += 1;
             if blank <= 2 {
+                if had_cr {
+                    out.push('\r');
+                }
                 out.push('\n');
             }
         } else {
             blank = 0;
             out.push_str(line);
+            if had_cr {
+                out.push('\r');
+            }
             out.push('\n');
+        }
+    }
+    // split('\n') on "a\n" yields ["a", ""] — the trailing empty part
+    // would have added a spurious final newline. Strip one if the
+    // source ended with '\n' (or "\r\n").
+    if source.ends_with('\n') {
+        out.truncate(out.len() - 1);
+        if source.ends_with("\r\n") && out.ends_with('\r') {
+            out.truncate(out.len() - 1);
         }
     }
     if source.is_empty() {

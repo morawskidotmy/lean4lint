@@ -354,8 +354,10 @@ fn whitespace_lint(path: &str, source: &str, line_length: usize, diags: &mut Vec
                 line: line_no,
                 column: 1,
                 code: "W191".into(),
-                message: "tab character in indentation".into(),
-                fixable: true,
+                message: "tab character in indentation (use fmt to fix)".into(),
+                // Not fixed by `check --fix` (apply_fixes handles only
+                // line-level trims; tab-to-space rewriting is fmt's job).
+                fixable: false,
             decl_start_byte: None,
             });
         }
