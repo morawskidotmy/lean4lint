@@ -25,10 +25,11 @@ pub fn apply_fixes(path: &str, source: &str, diags: &[Diagnostic]) -> String {
         match d.code.as_str() {
             "W291" | "W293" => {
                 if let Some((start, end)) = line_range(source, d.line) {
-                    // line_range's end includes a CRLF's '\r'. Trim only
-                    // spaces/tabs UP TO the '\r' (a plain trim_end would
-                    // stop at '\r', making the edit a no-op) and splice
-                    // out just the spaces; the '\r' itself stays.
+                    // line_range's end includes a CRLF's '\r'. Trim
+                    // spaces/tabs BEFORE the '\r' (a trim_end over the
+                    // raw slice stops at '\r' and makes the edit a
+                    // no-op), splice out just the spaces, and keep the
+                    // '\r' so the line's CR terminator survives.
                     let line = &source[start..end];
                     let no_cr = line.strip_suffix('\r').unwrap_or(line);
                     let content_end = no_cr.trim_end_matches([' ', '\t']).len();

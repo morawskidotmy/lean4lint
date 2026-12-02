@@ -255,6 +255,23 @@ fn crlf_line_offsets_not_desynced() {
 }
 
 #[test]
+fn w291_on_crlf_actually_trims_and_resolves() {
+    // Regression: trim_end_matches([' ', '\t']) stopped at the CRLF's
+    // '\r', making the W291 fix a zero-width no-op that never resolved.
+    let d = tmpdir("w291crlf");
+    std::fs::write(format!("{}/A.lean", d), b"#check a\r\ndef a := 1  \r\n").unwrap();
+    let (out, code) = run(&["check", ".", "--fix"], &d);
+    assert_eq!(code, 0, "fix must resolve W291 entirely:\n{out}");
+    let fixed = std::fs::read(format!("{}/A.lean", d)).unwrap();
+    // Trailing spaces gone, CR terminator preserved.
+    assert!(
+        fixed.ends_with(b"def a := 1\r\n"),
+        "trailing spaces not stripped, CR not preserved: {fixed:?}"
+    );
+}
+
+
+#[test]
 fn mutual_with_named_end_keeps_end() {
     // A `mutual` closes with a BARE `end`; a named `end Foo` belongs
     // to a namespace. Whole-block removal must not consume it.
