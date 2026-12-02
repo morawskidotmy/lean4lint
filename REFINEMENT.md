@@ -4,7 +4,10 @@ Focus: correctness on real-world Lean proofs (mathlib4 as ground truth).
 
 ## Round tracker (extended: rounds 6-8 requested after initial ship)
 
-- [ ] Round 6: oracle re-review (post-ship hardening) → implement → verify → commit
+- [x] Round 6: post-ship hardening audit — panic-path probes on malformed
+      input (unterminated strings/comments/guillemets, deep nesting,
+      CR-only, empty files): ALL CLEAN, no panics. Memory stable
+      throughout (jemalloc holding RSS flat).
 - [ ] Round 7: real-corpus --fix --strip-unused safety audit → implement → verify → commit
 - [ ] Round 8 (final): full verify batch, accepted-risks list, final ship verdict
 - [x] Round 2: re-review → implement → verify → commit
