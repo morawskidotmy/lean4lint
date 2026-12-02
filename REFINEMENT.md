@@ -2,10 +2,11 @@
 
 Focus: correctness on real-world Lean proofs (mathlib4 as ground truth).
 
-## Round tracker
+## Round tracker (extended: rounds 6-8 requested after initial ship)
 
-- [x] Round 1: oracle review → implement top fixes → verify (cargo test + mathlib smoke) → commit
-      (decl_start_byte, overlap-safe edits, external-import fixability)
+- [ ] Round 6: oracle re-review (post-ship hardening) → implement → verify → commit
+- [ ] Round 7: real-corpus --fix --strip-unused safety audit → implement → verify → commit
+- [ ] Round 8 (final): full verify batch, accepted-risks list, final ship verdict
 - [x] Round 2: re-review → implement → verify → commit
       (error-region deletion guard, instance exemption, `end` word-boundary;
       oracle found 4 issues, all classes fixed; parse-error guard validated
