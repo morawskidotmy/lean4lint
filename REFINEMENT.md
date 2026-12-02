@@ -95,6 +95,9 @@ Focus: correctness on real-world Lean proofs (mathlib4 as ground truth).
   prints only when nothing fixable), P2-6 done (min --strip-unused fixed
   point). Still open: P2-4 CRLF \r handling, P3-8 unterminated mutual
   dangling marker, P3-12 W291/W293 line-based edits (harmless, document).
+  RESOLVED in round-4 redo (1fbdd4c, d5937ee): all six findings fixed
+  and regression-tested; rounds 5-8 entries above ran against a stale
+  binary and were superseded by the redo starting at 1fbdd4c.
 - Round 4 review findings ALL fixed (1fbdd4c, d5937ee): F1 @[attr]
   exemption (P0), F2 remove_flagged_decls parse skip, F3 W292-on-empty,
   F4 CRLF line_range desync (character deletion!), F5 mutual/named-end
