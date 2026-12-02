@@ -11,7 +11,8 @@
 
 use crate::ast::{collect_declarations, parse};
 use crate::lint::Diagnostic;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use tree_sitter::Node;
 
 /// Apply fixes for the given diagnostics to the source text.
 pub fn apply_fixes(path: &str, source: &str, diags: &[Diagnostic]) -> String {
@@ -97,8 +98,41 @@ pub fn remove_flagged_decls(path: &str, source: &str, flagged: &[Diagnostic]) ->
     let tree = parse(source)?;
     let root = tree.root_node();
     let decls = collect_declarations(root, source);
+
+    // Group mutual-block members: when EVERY member of a `mutual` block
+    // is being deleted, remove the whole `mutual ... end` block instead
+    // of leaving an unparsable `mutual end` skeleton.
+    let mut mutual_all: Vec<(usize, usize)> = Vec::new(); // (start,end) of fully-deleted mutual blocks
+    let mut member_rows: HashMap<usize, Vec<usize>> = HashMap::new(); // mutual block start -> member rows
+    {
+        collect_mutual_blocks(root, source, &mut mutual_all, &mut member_rows);
+        for (mstart, mend) in &mutual_all {
+            let entry = member_rows.entry(*mstart).or_default();
+            for decl in &decls {
+                if decl.start_byte >= *mstart && decl.end_byte <= *mend {
+                    entry.push(decl.line - 1);
+                }
+            }
+        }
+    }
+    let mut whole_block: HashSet<usize> = HashSet::new(); // mutual block start bytes fully deleted
+    for (mstart, _) in &mutual_all {
+        if let Some(rows) = member_rows.get(mstart) {
+            if !rows.is_empty() && rows.iter().all(|r| target_rows.contains(r)) {
+                whole_block.insert(*mstart);
+            }
+        }
+    }
+
     let mut edits: Vec<(usize, usize)> = Vec::new();
     for decl in &decls {
+        // Skip members of mutual blocks being removed whole.
+        if member_rows
+            .iter()
+            .any(|(mstart, rows)| whole_block.contains(mstart) && rows.contains(&(decl.line - 1)))
+        {
+            continue;
+        }
         if target_rows.contains(&(decl.line - 1)) {
             let mut end = decl.end_byte;
             // Swallow exactly one following newline.
@@ -106,6 +140,16 @@ pub fn remove_flagged_decls(path: &str, source: &str, flagged: &[Diagnostic]) ->
                 end += 1;
             }
             edits.push((decl.start_byte, end));
+        }
+    }
+    // Whole mutual blocks: replace the full span (plus one newline).
+    for (mstart, mend) in &mutual_all {
+        if whole_block.contains(mstart) {
+            let mut end = *mend;
+            if source.as_bytes().get(end) == Some(&b'\n') {
+                end += 1;
+            }
+            edits.push((*mstart, end));
         }
     }
     if edits.is_empty() {
@@ -118,6 +162,34 @@ pub fn remove_flagged_decls(path: &str, source: &str, flagged: &[Diagnostic]) ->
         out.replace_range(start..end, "");
     }
     Some(out)
+}
+
+/// Find `mutual ... end` blocks: their byte ranges and the source rows
+/// of the declarations each block contains.
+fn collect_mutual_blocks(
+    root: Node,
+    source: &str,
+    blocks: &mut Vec<(usize, usize)>,
+    member_rows: &mut HashMap<usize, Vec<usize>>,
+) {
+    // The grammar's `mutual` node is a FLAT MARKER (spans only the
+    // keyword, like `section`/`namespace`); the block extends from the
+    // marker to the next top-level `end` node. Pair them by document
+    // order.
+    let mut open: Vec<usize> = Vec::new(); // start bytes of open blocks
+    let mut cursor = root.walk();
+    for child in root.children(&mut cursor) {
+        match child.kind() {
+            "mutual" => open.push(child.start_byte()),
+            "end" => {
+                if let Some(start) = open.pop() {
+                    blocks.push((start, child.end_byte()));
+                }
+            }
+            _ => {}
+        }
+    }
+    let _ = source;
 }
 
 fn line_range(source: &str, line_no: usize) -> Option<(usize, usize)> {

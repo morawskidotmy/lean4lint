@@ -159,6 +159,35 @@ fn mutual_group_kept_atomic() {
 }
 
 #[test]
+fn mutual_all_members_deleted_removes_skeleton() {
+    // Regression: deleting every member of a `mutual` block used to
+    // leave an unparsable `mutual\nend` skeleton.
+    let d = tmpdir("mutskel");
+    std::fs::write(
+        format!("{}/M.lean", d),
+        "mutual\ndef unusedA : Nat := 1\ndef unusedB : Nat := unusedA\nend\ntheorem keep : Bool := true\n",
+    )
+    .unwrap();
+    // NOTE: `keep` is itself unreferenced in this script file, so it's
+    // flagged too; the fixed point empties the file. To test the
+    // skeleton specifically, keep must be REFERENCED — use a second
+    // file referencing it.
+    // #eval roots Use.lean's decls: `u` stays live, anchoring `keep`.
+    std::fs::write(format!("{}/Use.lean", d), "import M\ntheorem u : Bool := keep\n#eval u\n").unwrap();
+    let (_, code) = run(&["check", ".", "--fix", "--strip-unused"], &d);
+    assert_eq!(code, 0);
+    let fixed = std::fs::read_to_string(format!("{}/M.lean", d)).unwrap();
+    assert!(
+        !fixed.contains("mutual"),
+        "mutual skeleton left behind:\n{fixed}"
+    );
+    assert!(
+        fixed.contains("theorem keep"),
+        "kept decl damaged:\n{fixed}"
+    );
+}
+
+#[test]
 fn private_decl_flagged_u002() {
     let d = tmpdir("priv");
     std::fs::write(
