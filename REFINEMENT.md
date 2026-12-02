@@ -29,6 +29,10 @@ Focus: correctness on real-world Lean proofs (mathlib4 as ground truth).
       worklist indexing (~30 dead lines, harmless); minify degraded
       mode on unterminated «; single-file F401 external heuristic.
       FINAL VERDICT: SHIP.
+      NOTE (round-4 redo): rounds 5-8 above ran on a STALE binary that
+      predated the round-4 fixes (nested-mutual panic fix, @[attr]
+      exemption, CRLF line_range desync fix). Their "PASS" verdicts
+      are invalid. Rounds 6-8 redone below against the current tree.
 - [x] Round 2: re-review → implement → verify → commit
       (error-region deletion guard, instance exemption, `end` word-boundary;
       oracle found 4 issues, all classes fixed; parse-error guard validated
@@ -48,9 +52,9 @@ Focus: correctness on real-world Lean proofs (mathlib4 as ground truth).
       tests green. Corpus: E-PARSE 1111 (documented grammar limitation,
       deletion-guarded), E501 10, F401 109 (up from 2 — dotted
       resolution now correctly attributes subdirectory imports).
-- [ ] Round 6
-- [ ] Round 7
-- [ ] Round 8 (final): verify batch, accepted-risks list, ship/no-ship verdict
+- [ ] Round 6 (redo): post-round-4 full re-review → implement → verify → commit
+- [ ] Round 7 (redo): re-review → implement → verify → commit
+- [ ] Round 8 (redo, final): verify batch, accepted-risks list, ship/no-ship verdict
 
 ## Verification tooling (run every round)
 
@@ -91,3 +95,10 @@ Focus: correctness on real-world Lean proofs (mathlib4 as ground truth).
   prints only when nothing fixable), P2-6 done (min --strip-unused fixed
   point). Still open: P2-4 CRLF \r handling, P3-8 unterminated mutual
   dangling marker, P3-12 W291/W293 line-based edits (harmless, document).
+- Round 4 review findings ALL fixed (1fbdd4c, d5937ee): F1 @[attr]
+  exemption (P0), F2 remove_flagged_decls parse skip, F3 W292-on-empty,
+  F4 CRLF line_range desync (character deletion!), F5 mutual/named-end
+  pairing, F6 report wording. Docs + 3 regression tests added. 33 tests.
+- Grammar regen: 3GiB/8GiB caps → allocation failed; uncapped/12GiB →
+  SIGKILLed (earlyoom?); 14GiB cap run in flight (gen6.log). Machine
+  had competing JVM load.
