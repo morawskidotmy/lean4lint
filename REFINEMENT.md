@@ -51,3 +51,10 @@ Focus: correctness on real-world Lean proofs (mathlib4 as ground truth).
   field; P3-8 skeleton `end` word-boundary done, unterminated mutual still
   leaves dangling marker; P3-9 lone-"\n" file after full deletion; P3-10
   minify docs mismatch; P3-11 imports_lint_file_local dead code.
+- Round 4 partial (0c440be, cb28068): P3-9 done (whitespace-only result →
+  empty file), P3-11 done (file-local import heuristic deleted),
+  P3-7 done (in_mutual field + plumbing removed), P3-10 done (minify/README
+  level docs corrected), P2-5 done (no duplicate report; pre-fix report
+  prints only when nothing fixable), P2-6 done (min --strip-unused fixed
+  point). Still open: P2-4 CRLF \r handling, P3-8 unterminated mutual
+  dangling marker, P3-12 W291/W293 line-based edits (harmless, document).
