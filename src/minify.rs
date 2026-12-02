@@ -2,9 +2,11 @@
 //! diff compression) while keeping the code valid Lean.
 //!
 //! Levels:
-//!   - `comments`  strip line comments and doc comments
+//!   - `comments`  strip line comments, doc comments (`/-- -/`), and
+//!                 module docstrings (`/-! -/`) — all comment forms
 //!   - `blank`     also collapse blank lines to single
-//!   - `all`       also strip module docstrings; with `--strip-unused`
+//!   - `all`       also remove line structure inside comments (comments
+//!                 collapse to nothing); with `--strip-unused`
 //!                 delete never-referenced declarations first.
 //!
 //! String literals and `«quoted»` identifiers are always preserved.

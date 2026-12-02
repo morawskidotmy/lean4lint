@@ -28,8 +28,6 @@ pub struct Declaration {
     pub kind: String,
     /// Whether the declaration carries `private`.
     pub is_private: bool,
-    /// Whether the declaration is inside a `mutual` block.
-    pub in_mutual: bool,
     /// Byte offset of the declaration's name identifier.
     pub name_pos: usize,
     /// Byte range of the full declaration node.
@@ -44,7 +42,7 @@ pub fn collect_declarations(root: Node, source: &str) -> Vec<Declaration> {
     let mut out = Vec::new();
     let mut namespace: Vec<String> = Vec::new();
     let mut scopes: Vec<i32> = Vec::new();
-    walk_commands(root, source, &mut namespace, &mut scopes, false, &mut out);
+    walk_commands(root, source, &mut namespace, &mut scopes, &mut out);
     out
 }
 
@@ -107,19 +105,11 @@ const SCOPE_NAMESPACE: i32 = 1;
 const SCOPE_SECTION: i32 = 2;
 const SCOPE_MUTUAL: i32 = 3;
 
-/// True when a SCOPE_MUTUAL is currently open (marker seen, `end` not
-/// yet reached). Mutual blocks don't nest inside non-mutual decls in a
-/// way that matters here; innermost-open wins.
-fn in_mutual_current(scopes: &[i32]) -> bool {
-    scopes.contains(&SCOPE_MUTUAL)
-}
-
 fn walk_commands(
     root: Node,
     source: &str,
     namespace: &mut Vec<String>,
     scopes: &mut Vec<i32>, // SCOPE_* constants
-    in_mutual: bool,
     out: &mut Vec<Declaration>,
 ) {
     let mut cursor = root.walk();
@@ -168,16 +158,13 @@ fn walk_commands(
                 }
             }
             "declaration" => {
-                // In-mutual iff a SCOPE_MUTUAL is open (mutual marker
-                // seen, matching `end` not yet reached).
-                let in_mut = in_mutual_current(scopes);
-                walk_declaration(child, source, namespace, in_mut, out);
+                walk_declaration(child, source, namespace, out);
             }
             // def/theorem/etc. may appear bare (without the `declaration`
             // wrapper) in some grammar paths.
             "def" | "theorem" | "lemma" | "abbrev" | "instance" | "axiom" | "opaque"
             | "constant" | "structure" | "class" | "inductive" | "class_inductive" => {
-                walk_decl_kind(child, source, namespace, in_mutual, out);
+                walk_decl_kind(child, source, namespace, out);
             }
             _ => {}
         }
@@ -188,13 +175,12 @@ fn walk_declaration(
     node: Node,
     source: &str,
     namespace: &mut Vec<String>,
-    in_mutual: bool,
     out: &mut Vec<Declaration>,
 ) {
     // `declaration` wraps exactly one declaration-kind child.
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        walk_decl_kind(child, source, namespace, in_mutual, out);
+        walk_decl_kind(child, source, namespace, out);
     }
 }
 
@@ -202,7 +188,6 @@ fn walk_decl_kind(
     node: Node,
     source: &str,
     namespace: &mut Vec<String>,
-    in_mutual: bool,
     out: &mut Vec<Declaration>,
 ) {
     let Some(kind) = kind_of(node) else { return };
@@ -236,7 +221,6 @@ fn walk_decl_kind(
         namespace: namespace.clone(),
         kind: kind.to_string(),
         is_private: has_private(owner, source),
-        in_mutual,
         name_pos,
         start_byte: start,
         end_byte: end,
@@ -322,7 +306,6 @@ mod tests {
         let tree = parse(src).unwrap();
         let decls = collect_declarations(tree.root_node(), src);
         assert_eq!(decls.len(), 2, "mutual members not collected: {:?}", decls);
-        assert!(decls.iter().all(|d| d.in_mutual));
     }
 
     #[test]

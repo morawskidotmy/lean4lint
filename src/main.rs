@@ -161,18 +161,23 @@ fn run_check(paths: &[PathBuf], fix: bool, strip_unused: bool, line_length: usiz
     all.extend(project.into_iter().map(|(_, d)| d));
     all.sort_by(|a, b| (&a.file, a.line, a.column).cmp(&(&b.file, b.line, b.column)));
 
-    // Report.
+    // Report. In --fix mode with actual changes, only the final-state
+    // report is printed (ruff semantics); the pre-fix report prints
+    // otherwise.
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
-    for d in &all {
-        writeln!(out, "{d}")?;
+    let report_pre = !fix;
+    if report_pre {
+        for d in &all {
+            writeln!(out, "{d}")?;
+        }
+        write!(
+            out,
+            "\nFound {} diagnostic{}\n",
+            all.len(),
+            if all.len() == 1 { "" } else { "s" }
+        )?;
     }
-    write!(
-        out,
-        "\nFound {} diagnostic{}\n",
-        all.len(),
-        if all.len() == 1 { "" } else { "s" }
-    )?;
 
     if fix {
         // Removing a declaration can orphan the declarations it was the
@@ -235,9 +240,24 @@ fn run_check(paths: &[PathBuf], fix: bool, strip_unused: bool, line_length: usiz
                 }
             }
         }
-        // Report the FINAL state (ruff semantics): recompute diagnostics
-        // on the fixed text. Unfixable leftovers (e.g. E501, external
-        // F401) still gate the exit code.
+        // Nothing changed → nothing was fixable; the pre-fix report is
+        // the final state. Print it now and exit with the same code as
+        // the no-fix path.
+        if changed_files == 0 {
+            for d in &all {
+                writeln!(out, "{d}")?;
+            }
+            write!(
+                out,
+                "\nFound {} diagnostic{}\n",
+                all.len(),
+                if all.len() == 1 { "" } else { "s" }
+            )?;
+            if !all.is_empty() {
+                std::process::exit(1);
+            }
+            return Ok(());
+        }
         let final_ws: Vec<Vec<lint::Diagnostic>> = current
             .par_iter()
             .map(|(path, src)| lint::lint_file_ws(path, src, line_length))
@@ -251,15 +271,13 @@ fn run_check(paths: &[PathBuf], fix: bool, strip_unused: bool, line_length: usiz
         final_all.extend(final_unused.into_iter().map(|(_, d)| d));
         final_all
             .sort_by(|a, b| (&a.file, a.line, a.column).cmp(&(&b.file, b.line, b.column)));
-        if changed_files > 0 {
-            writeln!(out)?;
-        }
+        writeln!(out)?;
         for d in &final_all {
             writeln!(out, "{d}")?;
         }
         write!(
             out,
-            "\nFound {} fixable diagnostic{} fixed; {} remaining\n",
+            "\nFound {} diagnostic{} fixed; {} remaining\n",
             all.len(),
             if all.len() == 1 { "" } else { "s" },
             final_all.len(),

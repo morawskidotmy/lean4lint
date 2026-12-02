@@ -36,9 +36,9 @@ lean4lint fmt src/
 lean4lint fmt --check src/     # CI mode: exit 1 if dirty
 
 # Minify: strip comments, docstrings, blank lines
-lean4lint min --level comments File.lean    # strip comments only
+lean4lint min --level comments File.lean    # strip all comment forms (incl. /-- -/ and /-! -/)
 lean4lint min --level blank File.lean       # + collapse blank lines
-lean4lint min --level all File.lean         # + module docstrings
+lean4lint min --level all File.lean         # + collapse comment interior line structure
 lean4lint min --strip-unused File.lean      # + delete unused declarations
 lean4lint min --in-place --level all src/   # write *.min.lean next to sources
 ```

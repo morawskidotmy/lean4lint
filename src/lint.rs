@@ -66,7 +66,6 @@ pub fn lint_file(path: &str, source: &str, line_length: usize) -> Vec<Diagnostic
         });
     }
 
-    imports_lint_file_local(path, source, root, &mut diags);
     whitespace_lint(path, source, line_length, &mut diags);
     diags
 }
@@ -313,56 +312,6 @@ fn collect_imports(root: Node, source: &str, idx: usize, out: &mut Vec<Vec<(Stri
                 out[idx].push((module, node.start_position().row + 1));
             }
         }
-    }
-}
-
-/// File-local unused-import heuristic (isolated single-file mode only):
-/// an import is "used" if its last path component appears as an
-/// identifier anywhere in the file.
-fn imports_lint_file_local(path: &str, source: &str, root: Node, diags: &mut Vec<Diagnostic>) {
-    let mut used: HashSet<String> = HashSet::new();
-    collect_body_ids(root, source, &mut used, true);
-
-    let mut cursor = root.walk();
-    for node in root.children(&mut cursor) {
-        if node.kind() != "import" {
-            continue;
-        }
-        let Some(name_node) = node.child_by_field_name("name") else {
-            continue;
-        };
-        let full = &source[name_node.start_byte()..name_node.end_byte()];
-        let last = full.rsplit('.').next().unwrap_or(full);
-        if used.contains(last) || used.contains(full) {
-            continue;
-        }
-        diags.push(Diagnostic {
-            file: path.to_string(),
-            line: node.start_position().row + 1,
-            column: node.start_position().column + 1,
-            code: "F401".into(),
-            message: format!("`import {full}` appears unused"),
-            fixable: true,
-        decl_start_byte: None,
-        });
-    }
-}
-
-fn collect_body_ids(node: Node, source: &str, used: &mut HashSet<String>, skip_imports: bool) {
-    let kind = node.kind();
-    if kind == "import" && skip_imports {
-        return;
-    }
-    if kind == "identifier" {
-        let text = source[node.start_byte()..node.end_byte()].trim().to_string();
-        if !text.is_empty() {
-            used.insert(text);
-        }
-        return;
-    }
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        collect_body_ids(child, source, used, skip_imports);
     }
 }
 

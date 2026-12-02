@@ -109,12 +109,13 @@ fn cross_file_import_resolution() {
         "used import flagged:\n{out}"
     );
     let (out2, code2) = run(&["check", ".", "--fix"], &d);
-    // External import remains (never auto-removed) → exit 1 with the
-    // final-state report (ruff semantics).
+    // External import remains (never auto-removed) and nothing was
+    // fixable → no "Fixed" output, pre-fix report stands, exit 1
+    // (ruff semantics: unfixable diagnostics = failure).
     assert_eq!(code2, 1, "--fix must exit 1 while unfixable diags remain:\n{out2}");
     assert!(
-        out2.contains("1 remaining"),
-        "final report must count remaining diags:\n{out2}"
+        out2.contains("Missing.Stuff"),
+        "final report must show the remaining diag:\n{out2}"
     );
     let fixed = std::fs::read_to_string(format!("{}/Use.lean", d)).unwrap();
     assert!(fixed.contains("import Defs"), "removed used import:\n{fixed}");

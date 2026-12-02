@@ -275,6 +275,11 @@ pub fn remove_flagged_decls(path: &str, source: &str, flagged: &[Diagnostic]) ->
         pos = end.max(pos);
     }
     out.push_str(&source[pos..]);
+    // A file reduced to pure whitespace is better as an empty file
+    // (avoids a lone "\n" after deleting every declaration).
+    if out.trim().is_empty() {
+        return Some(String::new());
+    }
     Some(out)
 }
 
