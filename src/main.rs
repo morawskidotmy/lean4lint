@@ -1,0 +1,310 @@
+//! lean4lint — an extremely fast Lean 4 linter, formatter, and minifier.
+//!
+//! ruff-style single binary:
+//!   lean4lint check [PATHS]...            lint (unused decls/imports, style)
+//!   lean4lint check --fix                 autofix safe diagnostics
+//!   lean4lint check --fix --strip-unused  also delete never-referenced decls
+//!   lean4lint fmt [PATHS]...              conservative whitespace formatter
+//!   lean4lint min [PATHS]...              minify (strip comments/blank lines)
+
+mod ast;
+mod fix;
+mod fmt;
+mod lint;
+mod minify;
+
+use anyhow::{bail, Context, Result};
+use clap::{Parser, Subcommand};
+use rayon::prelude::*;
+use std::collections::HashMap;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+
+#[derive(Parser)]
+#[command(
+    name = "lean4lint",
+    version,
+    about = "An extremely fast Lean 4 linter, formatter, and minifier"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+    /// Maximum line length for E501.
+    #[arg(long, default_value_t = 100, global = true)]
+    line_length: usize,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Lint files for unused declarations/imports and style issues.
+    Check {
+        /// Files or directories to check.
+        paths: Vec<PathBuf>,
+        /// Apply safe fixes in place.
+        #[arg(long)]
+        fix: bool,
+        /// Flag every unreferenced declaration (not just private ones)
+        /// and delete them with --fix.
+        #[arg(long)]
+        strip_unused: bool,
+    },
+    /// Conservative whitespace formatter.
+    Fmt {
+        paths: Vec<PathBuf>,
+        /// Check only; exit 1 if files would change.
+        #[arg(long)]
+        check: bool,
+    },
+    /// Minify: strip comments and blank lines.
+    Min {
+        paths: Vec<PathBuf>,
+        /// Level: comments | blank | all.
+        #[arg(long, default_value = "blank")]
+        level: String,
+        /// Delete never-referenced declarations before minifying.
+        #[arg(long)]
+        strip_unused: bool,
+        /// Write output next to input as `*.min.lean` instead of stdout.
+        #[arg(long)]
+        in_place: bool,
+    },
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    match cli.command {
+        Command::Check {
+            paths,
+            fix,
+            strip_unused,
+        } => run_check(&paths, fix, strip_unused, cli.line_length),
+        Command::Fmt { paths, check } => run_fmt(&paths, check),
+        Command::Min {
+            paths,
+            level,
+            strip_unused,
+            in_place,
+        } => run_min(&paths, &level, strip_unused, in_place),
+    }
+}
+
+/// Gather `*.lean` files from paths (recursing into directories).
+fn gather(paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    for p in paths {
+        if p.is_dir() {
+            for entry in gather_dir(p)? {
+                if entry.extension().and_then(|e| e.to_str()) == Some("lean") {
+                    files.push(entry);
+                }
+            }
+        } else if p.extension().and_then(|e| e.to_str()) == Some("lean") {
+            files.push(p.clone());
+        } else {
+            bail!("not a .lean file or directory: {}", p.display());
+        }
+    }
+    if files.is_empty() {
+        bail!("no .lean files found in the given paths");
+    }
+    files.sort();
+    files.dedup();
+    Ok(files)
+}
+
+fn gather_dir(dir: &Path) -> Result<Vec<PathBuf>> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for entry in std::fs::read_dir(&d).with_context(|| format!("reading {}", d.display()))? {
+            let entry = entry?;
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else {
+                out.push(path);
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn read_files(paths: &[PathBuf]) -> Result<Vec<(String, String)>> {
+    paths
+        .iter()
+        .map(|p| {
+            let src =
+                std::fs::read_to_string(p).with_context(|| format!("reading {}", p.display()))?;
+            Ok((p.display().to_string(), src))
+        })
+        .collect()
+}
+
+fn run_check(paths: &[PathBuf], fix: bool, strip_unused: bool, line_length: usize) -> Result<()> {
+    let file_paths = gather(paths)?;
+    let files = read_files(&file_paths)?;
+
+    // File-level diagnostics in parallel (parse errors, whitespace,
+    // file-local import heuristic).
+    let file_diags: Vec<Vec<lint::Diagnostic>> = files
+        .par_iter()
+        .map(|(path, src)| lint::lint_file(path, src, line_length))
+        .collect();
+
+    // Project-wide analysis (unused declarations, cross-file imports).
+    // Always runs — even for one file — but whether public unreferenced
+    // decls are flagged depends on `strip_unused` (aggressive mode).
+    let project = lint::project_analysis(&files, strip_unused);
+    let mut all: Vec<lint::Diagnostic> = file_diags.into_iter().flatten().collect();
+    // Project import resolution supersedes the file-local heuristic.
+    all.retain(|d| d.code != "F401");
+    all.extend(project.into_iter().map(|(_, d)| d));
+    all.sort_by(|a, b| (&a.file, a.line, a.column).cmp(&(&b.file, b.line, b.column)));
+
+    // Report.
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
+    for d in &all {
+        writeln!(out, "{d}")?;
+    }
+    write!(
+        out,
+        "\nFound {} diagnostic{}\n",
+        all.len(),
+        if all.len() == 1 { "" } else { "s" }
+    )?;
+
+    if fix {
+        // Removing a declaration can orphan the declarations it was the
+        // last referencer of; iterate to a fixed point (bounded).
+        let mut current = files.clone();
+        for _round in 0..10 {
+            let round_unused = lint::project_analysis(&current, strip_unused);
+            let round_ws: Vec<Vec<lint::Diagnostic>> = current
+                .par_iter()
+                .map(|(path, src)| {
+                    // Only whitespace/parse diags on the current text.
+                    lint::lint_file_ws(path, src, line_length)
+                })
+                .collect();
+            let mut round_all: Vec<lint::Diagnostic> =
+                round_ws.into_iter().flatten().collect();
+            if current.len() > 1 {
+                round_all.retain(|d| d.code != "F401");
+            }
+            round_all.extend(round_unused.into_iter().map(|(_, d)| d));
+            round_all
+                .sort_by(|a, b| (&a.file, a.line, a.column).cmp(&(&b.file, b.line, b.column)));
+
+            let mut changed_any = false;
+            let mut next = Vec::with_capacity(current.len());
+            for (path, src) in &current {
+                let mut new_src = fix::apply_fixes(path, src, &round_all);
+                if strip_unused {
+                    if let Some(stripped) = fix::remove_flagged_decls(path, &new_src, &round_all)
+                    {
+                        new_src = stripped;
+                    }
+                }
+                changed_any |= new_src != *src;
+                next.push((path.clone(), new_src));
+            }
+            current = next;
+            if !changed_any {
+                break;
+            }
+        }
+        for (path, src) in &current {
+            let orig = files.iter().find(|(p, _)| p == path).map(|(_, s)| s);
+            if let Some(orig) = orig {
+                if src != orig {
+                    std::fs::write(path, src).with_context(|| format!("writing {}", path))?;
+                    eprintln!("Fixed {}", path);
+                }
+            }
+        }
+    }
+
+    if !all.is_empty() && !fix {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+fn run_fmt(paths: &[PathBuf], check_only: bool) -> Result<()> {
+    let file_paths = gather(paths)?;
+    let mut changed = 0usize;
+    for p in &file_paths {
+        let src = std::fs::read_to_string(p).with_context(|| format!("reading {}", p.display()))?;
+        let formatted = fmt::format_source(&src);
+        if formatted != src {
+            changed += 1;
+            if check_only {
+                eprintln!("Would reformat: {}", p.display());
+            } else {
+                std::fs::write(p, &formatted)
+                    .with_context(|| format!("writing {}", p.display()))?;
+                eprintln!("Reformatted: {}", p.display());
+            }
+        }
+    }
+    if check_only && changed > 0 {
+        eprintln!("{changed} file(s) would be reformatted");
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+fn run_min(paths: &[PathBuf], level: &str, strip_unused: bool, in_place: bool) -> Result<()> {
+    if !matches!(level, "comments" | "blank" | "all") {
+        bail!("--level must be one of: comments, blank, all");
+    }
+    let file_paths = gather(paths)?;
+    let files = read_files(&file_paths)?;
+
+    // Optionally delete unused declarations first: compute project
+    // analysis aggressively, then delete exactly the flagged decls.
+    let stripped: Vec<(String, String)> = if strip_unused {
+        let unused = lint::project_analysis(&files, true);
+        let mut by_file: HashMap<&str, Vec<&lint::Diagnostic>> = HashMap::new();
+        for (_i, d) in &unused {
+            by_file.entry(d.file.as_str()).or_default().push(d);
+        }
+        files
+            .iter()
+            .map(|(path, src)| {
+                let new_src = match by_file.get(path.as_str()) {
+                    Some(diags) => {
+                        let owned: Vec<lint::Diagnostic> = diags.iter().map(|d| (*d).clone()).collect();
+                        fix::remove_flagged_decls(path, src, &owned)
+                            .unwrap_or_else(|| src.clone())
+                    }
+                    None => src.clone(),
+                };
+                (path.clone(), new_src)
+            })
+            .collect()
+    } else {
+        files.clone()
+    };
+
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
+    for (path, src) in &stripped {
+        let min = minify::minify(src, level);
+        if in_place {
+            let p = Path::new(path);
+            let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("out");
+            let parent = p.parent().unwrap_or(Path::new("."));
+            let dest = parent.join(format!("{stem}.min.lean"));
+            std::fs::write(&dest, &min).with_context(|| format!("writing {}", dest.display()))?;
+            eprintln!("Wrote {}", dest.display());
+        } else {
+            if stripped.len() > 1 {
+                writeln!(out, "--!file: {path}")?;
+            }
+            out.write_all(min.as_bytes())?;
+        }
+    }
+    Ok(())
+}

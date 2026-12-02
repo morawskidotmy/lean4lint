@@ -1,0 +1,17 @@
+[package]
+name = "lean4lint"
+version = "0.1.0"
+edition = "2021"
+description = "An extremely fast Lean 4 linter, formatter, and minifier — ruff-style, single binary"
+license = "MIT"
+
+[dependencies]
+tree-sitter = "0.25"
+tree-sitter-lean = { path = "/home/dj/vendor-tree-sitter-lean" }
+clap = { version = "4", features = ["derive"] }
+anyhow = "1"
+rayon = "1"
+
+[profile.release]
+lto = true
+codegen-units = 1
