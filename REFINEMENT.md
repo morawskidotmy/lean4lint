@@ -105,3 +105,10 @@ Focus: correctness on real-world Lean proofs (mathlib4 as ground truth).
 - Grammar regen: 3GiB/8GiB caps → allocation failed; uncapped/12GiB →
   SIGKILLed (earlyoom?); 14GiB cap run in flight (gen6.log). Machine
   had competing JVM load.
+
+- Round 5 (redo) probes (06a7af2 tree): interaction matrix of stacked
+  fixes verified on the release binary — mutual skeleton x CRLF (clean,
+  b''), @[simp] x mutual member x --strip-unused (member survives),
+  W291 on CRLF line 3 (\\r preserved, no desync), fmt CRLF preservation
+  (works), dotted A.B.C resolution multi-file (resolves + fixes to
+  empty) vs single-file (correctly external/unfixable). 33 tests green.
